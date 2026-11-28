@@ -322,7 +322,8 @@ fn console(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
         ScrollArea::vertical()
             .id_salt("conversation")
             .auto_shrink([false, false])
-            .max_height(height - 130.0)
+            .max_height(height - 150.0)
+            .stick_to_bottom(true)
             .show(ui, |ui| {
                 if app.messages.is_empty() {
                     ui.add_space(30.0);
@@ -372,7 +373,11 @@ fn console(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
             if response.changed() {
                 app.input_changed = true;
             }
-            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            // A single-line `TextEdit` swallows Enter and reports it as a lost
+            // focus. Ask for the raw key press *before* the widget is drawn so
+            // the very first Enter is not consumed by the text editor.
+            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter_pressed {
                 app.submit();
             }
             if app.listening {

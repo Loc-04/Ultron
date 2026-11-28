@@ -582,6 +582,9 @@ impl UltronApp {
             self.status_message = Some("Nghiên cứu sâu hoàn tất.".into());
         }
 
+        // Draw the interface.
+        crate::ui::draw(ctx, self);
+
         if self.hidden {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         } else {
@@ -599,6 +602,10 @@ impl UltronApp {
 impl eframe::App for UltronApp {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         UltronApp::update(self, ctx, frame);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        let _ = self.config.save();
     }
 }
 

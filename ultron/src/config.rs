@@ -104,7 +104,9 @@ impl Default for SearchConfig {
             language: "vi".to_string(),
             max_results: 8,
             timeout_secs: 12,
-            deep_research: true,
+            // The console tab is a fast lookup; deep research is opt-in via the
+            // ⚡ button or the Research tab, so it must not slow every query.
+            deep_research: false,
             deep_parallelism: 3,
             deep_rounds: 2,
         }
