@@ -1,0 +1,4 @@
+[build]
+# Keep the build artefacts inside the project so the final .exe ships with
+# the source tree and nothing leaks into a temporary cache.
+target-dir = "target"

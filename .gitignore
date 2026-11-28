@@ -1,0 +1,26 @@
+# ── Build artefacts ────────────────────────────────────────────────────────
+target/
+**/target/
+*.exe
+*.pdb
+*.ilk
+
+# ── Logs ───────────────────────────────────────────────────────────────────
+*.log
+_build*.log
+_winget*.log
+
+# ── ONNX models (444 MB) — fetched by scripts/fetch-models.ps1 ─────────────
+models/
+*.onnx
+*.onnx.json
+
+# ── Editor / OS ────────────────────────────────────────────────────────────
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ── Local runtime config ───────────────────────────────────────────────────
+config.json
