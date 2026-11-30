@@ -40,8 +40,40 @@ Write-Host '[1/5] cargo build --release'
 Push-Location $proj
 try {
     $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
-    & cargo build --release
-    if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+
+    # `piper-phonemize` 1.6.1 bakes the espeak-ng data into the binary:
+    #
+    #     const ESPEAK_NG_DATA_BZ2: &[u8] = include_bytes!(env!("ESPEAK_NG_DATA_PATH"));
+    #
+    # `env!()` is resolved when the crate is compiled. The crate's own build
+    # script exports the variable — but only if the archive already exists,
+    # and the archive is downloaded by `piper-phonemize-sys`, which cargo may
+    # compile *after* the parent crate. On a cold build the parent then fails:
+    #
+    #     error: environment variable `ESPEAK_NG_DATA_PATH` not defined at compile time
+    #
+    # So the build runs twice: the first pass compiles `piper-phonemize-sys`
+    # (which downloads the archive into its OUT_DIR), the second pass points
+    # `ESPEAK_NG_DATA_PATH` at that file and finishes the job. The second
+    # pass reuses every artefact from the first.
+    & cargo build --release --locked 2>&1 | Tee-Object -Variable buildLog
+    if ($LASTEXITCODE -ne 0) {
+        if ($buildLog -match 'ESPEAK_NG_DATA_PATH') {
+            Write-Host '  the espeak-ng data was not ready yet; retrying with it' -ForegroundColor Yellow
+            $archive = Get-ChildItem -Path (Join-Path $root 'ultron\target') `
+                -Recurse -Filter 'espeak-ng-data.tar.bz2' -ErrorAction SilentlyContinue |
+                Select-Object -First 1
+            if (-not $archive) {
+                throw 'the build needs the espeak-ng data archive, but it could not be found'
+            }
+            Write-Host ("  espeak-ng data: {0}" -f $archive.FullName)
+            $env:ESPEAK_NG_DATA_PATH = $archive.FullName
+            & cargo build --release --locked
+            if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+        } else {
+            throw 'cargo build failed'
+        }
+    }
 } finally {
     Pop-Location
 }

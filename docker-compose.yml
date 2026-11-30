@@ -37,6 +37,9 @@ services:
       - ./data:/build/data
     environment:
       CARGO_TARGET_DIR: /build/target
+      # The crate's `src/` is mounted directly into /build/src, so the
+      # project root is /build, not /build/ultron.
+      ULTRON_PROJECT_DIR: /build
       # The binary depends on `libsherpa-onnx-c-api.so` and
       # `libonnxruntime.so` at run time. The `sherpa-onnx` build script
       # copies them next to the executable, but the dynamic loader needs
@@ -44,7 +47,7 @@ services:
       LD_LIBRARY_PATH: /build/target/release:/build/target/sherpa-onnx-prebuilt
       ULTRON_HOME: /build/data
     command: >
-      bash -c "cargo build --release --locked &&
+      bash -c "bash scripts/build.sh --release &&
                cargo test --release --locked &&
                ./target/release/ultron --self-test"
 
