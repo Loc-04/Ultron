@@ -8,7 +8,7 @@
 //!
 //! Sources (all key-free):
 //!   * Bing web results (HTML)          — general web
-//!   * Wikipedia REST/action API         — encyclopaedic answers (vi + en)
+//!   * Wikipedia REST/action API         — encyclopaedic answers (en)
 //!   * DuckDuckGo Instant Answer API    — fact boxes
 //!   * Startpage / Mojeek / Brave        — opportunistic fallbacks
 //!
@@ -74,8 +74,6 @@ pub struct Answer {
 /// Options controlling a search.
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
-    /// Preferred language of results.
-    pub language: String,
     /// Maximum results per query.
     pub max_results: usize,
     /// Timeout for one HTTP request.
@@ -91,7 +89,6 @@ pub struct SearchOptions {
 impl Default for SearchOptions {
     fn default() -> Self {
         Self {
-            language: "vi".into(),
             max_results: 8,
             timeout: Duration::from_secs(12),
             deep: false,
@@ -132,10 +129,20 @@ impl SearchEngine {
         let mut engines_failed = Vec::new();
 
         // --- Round 0: the user's own query -----------------------------------
+        // The primary engines run concurrently with `tokio::join!`: they each
+        // take `&self`, so the immutable borrows compose fine. This turns a
+        // ~3-4s serial chain into roughly the latency of the slowest engine.
         let mut all_results: Vec<SearchResult> = Vec::new();
         let mut sub_queries = vec![query.to_string()];
 
-        match self.run_query(query).await {
+        let (bing_res, wiki_res, ddg_res, mojeek_res) = tokio::join!(
+            self.bing(query),
+            self.wikipedia(query),
+            self.duckduckgo_instant(query),
+            self.mojeek(query),
+        );
+
+        match bing_res {
             Ok(mut res) => {
                 engines_used.push("bing".into());
                 all_results.append(&mut res);
@@ -144,20 +151,29 @@ impl SearchEngine {
         }
 
         // Wikipedia is extremely fast and gives an authoritative lead.
-        if let Ok(w) = self.wikipedia(query).await {
-            engines_used.push("wikipedia".into());
-            all_results.extend(w);
-        } else {
-            engines_failed.push("wikipedia".into());
+        match wiki_res {
+            Ok(w) => {
+                engines_used.push("wikipedia".into());
+                all_results.extend(w);
+            }
+            Err(_) => engines_failed.push("wikipedia".into()),
         }
 
         // DuckDuckGo instant answers (fact boxes).
-        match self.duckduckgo_instant(query).await {
+        match ddg_res {
             Ok(mut r) => {
                 engines_used.push("duckduckgo".into());
                 all_results.append(&mut r);
             }
             Err(e) => engines_failed.push(format!("duckduckgo: {e}")),
+        }
+
+        // Mojeek is an opportunistic secondary index: use it only when Bing
+        // returned too little (same policy as `run_query`).
+        if all_results.len() < self.options.max_results {
+            if let Ok(mut r) = mojeek_res {
+                all_results.append(&mut r);
+            }
         }
 
         // --- Deep research: fan out into derived queries ---------------------
@@ -213,14 +229,46 @@ impl SearchEngine {
         let ranked = rank_results(&all_results, query, self.options.max_results);
 
         // --- Fetch the most promising pages for richer context --------------
-        let mut pages = Vec::new();
-        for result in ranked.iter().take(4) {
-            if let Ok(page) = self.fetch_page(&result.url).await {
-                pages.push(page);
-            }
-        }
+        // The up-to-4 top pages are downloaded concurrently with
+        // `tokio::join!` so one slow site can no longer serialise the round.
+        let urls: Vec<String> = ranked.iter().take(4).map(|r| r.url.clone()).collect();
+        let u0 = urls.first().cloned();
+        let u1 = urls.get(1).cloned();
+        let u2 = urls.get(2).cloned();
+        let u3 = urls.get(3).cloned();
+        let (p0, p1, p2, p3) = tokio::join!(
+            async {
+                match u0 {
+                    Some(u) => self.fetch_page(&u).await,
+                    None => Err(anyhow::anyhow!("no_page")),
+                }
+            },
+            async {
+                match u1 {
+                    Some(u) => self.fetch_page(&u).await,
+                    None => Err(anyhow::anyhow!("no_page")),
+                }
+            },
+            async {
+                match u2 {
+                    Some(u) => self.fetch_page(&u).await,
+                    None => Err(anyhow::anyhow!("no_page")),
+                }
+            },
+            async {
+                match u3 {
+                    Some(u) => self.fetch_page(&u).await,
+                    None => Err(anyhow::anyhow!("no_page")),
+                }
+            },
+        );
+        // Only successfully fetched pages, in their original ranking order.
+        let pages: Vec<PageContent> = [p0, p1, p2, p3]
+            .into_iter()
+            .filter_map(|p| p.ok())
+            .collect();
 
-        let text = synthesize(query, &ranked, &pages, &self.options.language);
+        let text = synthesize(query, &ranked, &pages);
 
         Ok(Answer {
             text,
@@ -251,18 +299,15 @@ impl SearchEngine {
 
     /// Parse Bing's HTML result page.
     async fn bing(&self, query: &str) -> Result<Vec<SearchResult>> {
-        let lang = if self.options.language == "vi" { "vi" } else { "en" };
         let url = format!(
-            "https://www.bing.com/search?q={}&count={}&setlang={}&mkt={}",
+            "https://www.bing.com/search?q={}&count={}&setlang=en&mkt=en-US",
             net::encode(query),
             self.options.max_results.clamp(5, 20),
-            lang,
-            if lang == "vi" { "vi-VN" } else { "en-US" }
         );
         let resp = self
             .client
             .get(&url)
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9,vi;q=0.8")
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
             .send()
             .await?
             .error_for_status()?;
@@ -283,9 +328,9 @@ impl SearchEngine {
         Ok(parse_mojeek(&html, self.options.max_results))
     }
 
-    /// Query the Wikipedia action API in the configured language.
+    /// Query the English Wikipedia action API.
     async fn wikipedia(&self, query: &str) -> Result<Vec<SearchResult>> {
-        let lang = if self.options.language == "vi" { "vi" } else { "en" };
+        let lang = "en";
         // Use the plain search list (cheap) first so we can pick the article
         // whose title actually matches the query, then fetch its extract.
         let list_url = format!(
@@ -422,11 +467,19 @@ impl SearchEngine {
     }
 
     /// Download a page and reduce it to readable plain text.
+    ///
+    /// The download is hard-capped at 2 MB and uses a shorter (8s) timeout
+    /// than the general client, so a huge or slow page can never stall the
+    /// answer.
     pub async fn fetch_page(&self, url: &str) -> Result<PageContent> {
+        const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
+        const PAGE_TIMEOUT: Duration = Duration::from_secs(8);
+
         let resp = self
             .client
             .get(url)
-            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9,vi;q=0.8")
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
+            .timeout(PAGE_TIMEOUT)
             .send()
             .await?
             .error_for_status()?;
@@ -440,7 +493,16 @@ impl SearchEngine {
             // Ultron does not ship a PDF parser; fall back to the snippet.
             return Err(anyhow::anyhow!("pdf_not_supported"));
         }
+        // Reject oversized pages before buffering them entirely.
+        if let Some(len) = resp.content_length() {
+            if len as usize > MAX_PAGE_BYTES {
+                return Err(anyhow::anyhow!("page_too_large"));
+            }
+        }
         let bytes = resp.bytes().await?;
+        if bytes.len() > MAX_PAGE_BYTES {
+            return Err(anyhow::anyhow!("page_too_large"));
+        }
         let (text, _, _) = encoding_rs::UTF_8.decode(&bytes);
         let title = extract_title(&text);
         let cleaned = net::clean_text(&text);
@@ -635,7 +697,7 @@ pub fn parse_mojeek(html: &str, max: usize) -> Vec<SearchResult> {
 
 /// How well an article title matches a free-text query (0.0 – 1.0).
 ///
-/// Only the *significant* words of the query count, so "So sánh Rust và C++"
+/// Only the *significant* words of the query count, so "compare Rust and C++"
 /// is judged on "Rust" and "C++" rather than on the stop-words.
 pub fn title_match_score(title: &str, query: &str) -> f32 {
     let stemmer = rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::English);
@@ -665,10 +727,10 @@ pub fn title_match_score(title: &str, query: &str) -> f32 {
     (hits / terms.len() as f32).min(1.0)
 }
 
-/// Vietnamese/English stop words ignored during matching.
+/// English stop words ignored during matching.
 const STOP_WORDS: [&str; 24] = [
-    "của", "là", "và", "có", "cho", "với", "những", "các", "một", "được", "trong", "về", "so",
-    "sánh", "theo", "này", "đó", "tôi", "bạn", "làm", "gì", "how", "what", "why",
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "is", "are", "was",
+    "were", "be", "been", "have", "has", "had", "do", "does", "did", "how",
 ];
 
 /// Score and deduplicate results against the query.
@@ -785,7 +847,9 @@ pub fn normalize_url(url: &str) -> String {
 /// Derive additional search queries from the original question and results.
 pub fn derive_queries(query: &str, results: &[SearchResult]) -> Vec<String> {
     let mut derived = Vec::new();
-    let question_words = ["là gì", "define", "what is", "cách", "how to", "so sánh", "vs", "lợi ích", "hướng dẫn"];
+    let question_words = [
+        "define", "what is", "how to", "compare", "vs", "benefits", "tutorial", "guide",
+    ];
 
     for word in question_words {
         if query.to_lowercase().contains(word) {
@@ -838,19 +902,14 @@ pub fn derive_follow_ups(query: &str, results: &[SearchResult]) -> Vec<String> {
         }
     }
     if out.is_empty() && !query.is_empty() {
-        out.push(format!("{query} điều kiện ứng dụng thực tế"));
+        out.push(format!("{query} real world application constraints"));
     }
     out.truncate(4);
     out
 }
 
 /// Produce a local, extractive answer from the gathered evidence.
-pub fn synthesize(
-    query: &str,
-    results: &[SearchResult],
-    pages: &[PageContent],
-    language: &str,
-) -> String {
+pub fn synthesize(query: &str, results: &[SearchResult], pages: &[PageContent]) -> String {
     let mut parts: Vec<String> = Vec::new();
 
     // 1) Lead with the strongest snippet/encyclopaedic extract.
@@ -899,23 +958,17 @@ pub fn synthesize(
     }
 
     let mut answer = String::new();
-    if language == "vi" {
-        answer.push_str(&format!("**Câu trả lời cho:** {query}\n\n"));
-    } else {
-        answer.push_str(&format!("**Answer for:** {query}\n\n"));
-    }
+    answer.push_str(&format!("**Answer for:** {query}\n\n"));
     if parts.is_empty() {
-        answer.push_str(if language == "vi" {
-            "Tôi chưa tìm thấy đủ dữ liệu để tổng hợp. Dưới đây là các nguồn tham khảo gần nhất:\n\n"
-        } else {
-            "I could not gather enough evidence to synthesise an answer. Here are the closest sources:\n\n"
-        });
+        answer.push_str(
+            "I could not gather enough evidence to synthesise an answer. Here are the closest sources:\n\n",
+        );
     } else {
         answer.push_str(&parts.join("\n\n"));
         answer.push('\n');
     }
     if !bullets.is_empty() {
-        answer.push_str("\n**Nguồn / Sources:**\n");
+        answer.push_str("\n**Sources:**\n");
         answer.push_str(&bullets.join("\n"));
     }
     answer

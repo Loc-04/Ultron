@@ -1,0 +1,14 @@
+# Build context hygiene: keep the image small and the layer cache stable.
+target/
+**/target/
+dist/
+models/
+.git/
+.gitignore
+docs/
+*.md
+!README.md
+config.json
+*.log
+.vscode/
+.idea/

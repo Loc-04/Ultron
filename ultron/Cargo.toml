@@ -2,7 +2,7 @@
 name = "ultron"
 version = "0.1.0"
 edition = "2024"
-description = "Ultron - Personal AI Assistant with offline Vietnamese/English speech recognition, TTS and an independent search engine"
+description = "Ultron - Local-first personal intelligence system with offline speech recognition, TTS and a self-accumulating search corpus"
 license = "MIT"
 
 [[bin]]
@@ -15,34 +15,55 @@ egui = "0.31.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 anyhow = "1.0.105"
-thiserror = "2.0.21"
 dirs = "7.0.0"
 chrono = "0.4.45"
 urlencoding = "2.1.3"
 encoding_rs = "0.8.44"
-regex = "1.13.2"
-once_cell = "1.21.4"
-rand = "0.9"
-log = "0.4"
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls", "gzip", "brotli", "charset", "http2"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
-scraper = "0.29.0"
 rust-stemmers = "1.2.0"
-sherpa-onnx = "2.0.3"
+sherpa-onnx = { version = "2.0.3", default-features = false, features = [
+    # The **shared** build. The static build bundles ONNX Runtime into the
+    # executable as `libonnxruntime.a`, which would collide with the
+    # statically linked `ort` below (duplicate symbols at link time). The
+    # shared build loads `libonnxruntime.so` / `onnxruntime.dll` at run time,
+    # so the ASR runtime and the embedding runtime are two *separate*
+    # instances in one address space — exactly what spike S1 verifies.
+    "shared",
+] }
 cpal = "0.18.2"
 piper-phonemize = "1.6.1"
 
-[target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
-    "Win32_Foundation",
-    "Win32_System_Com",
-    "Win32_System_Threading",
-    "Win32_Security",
-    "Win32_UI_WindowsAndMessaging",
+# --- Corpus persistence -------------------------------------------------
+# `bundled` compiles SQLite from C source via the `cc` crate. The bundled
+# build enables FTS5 by default (see libsqlite3-sys' build.rs), which is
+# what the lexical retrieval channel needs.
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+
+# --- Local embeddings ---------------------------------------------------
+# `ort` loads the ONNX Runtime dynamically from `onnxruntime.dll`. The
+# default `download-binaries` feature would fetch the DLL inside a build
+# script, which this host's Application Control policy blocks; the DLL is
+# therefore fetched by `scripts/fetch-models.ps1` like the other models.
+ort = { version = "2.0.0-rc.15", default-features = false, features = [
+    "std",
+    "ndarray",
+    "load-dynamic",
 ] }
+tokenizers = { version = "0.21.2", default-features = false, features = [
+    "onig",
+] }
+
+# Content hashing for the corpus idempotency key.
+sha2 = "0.10.9"
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "unwind"
+# `strip = true` is applied by `scripts/build-release.ps1` through
+# `RUSTFLAGS` at release time instead of here. Putting it in the profile
+# invalidates the fingerprint of every dependency, which forces cargo to
+# rebuild each build script — and on a machine with Smart App Control enabled
+# those freshly built, unsigned build scripts are blocked from running.

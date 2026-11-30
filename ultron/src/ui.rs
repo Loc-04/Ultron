@@ -11,6 +11,13 @@ use egui::{Align, Layout, Pos2, RichText, ScrollArea, Stroke, TextEdit, Vec2};
 use crate::app::{Tab, UltronApp};
 use crate::theme::{self, UltronPalette};
 
+/// The one-line description shown in the header and in the empty state.
+///
+/// The product is a **local-first personal intelligence system**, not an
+/// assistant with a persona. There is no greeting and no "how may I serve
+/// you" — the user searches, and Ultron searches back.
+pub const TAGLINE: &str = "Local-first personal intelligence · no API key · no cloud";
+
 /// Draw the whole UI.
 pub fn draw(ctx: &egui::Context, app: &mut UltronApp) {
     let palette = app.palette();
@@ -121,14 +128,14 @@ fn header(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(4.0);
-            if ui.button("✕").on_hover_text("Đóng (Ultron vẫn chạy ngầm)").clicked() {
+            if ui.button("✕").on_hover_text("Close (Ultron keeps running in the background)").clicked() {
                 app.request_close();
             }
-            if ui.button("—").on_hover_text("Thu nhỏ").clicked() {
+            if ui.button("—").on_hover_text("Minimize").clicked() {
                 app.minimize();
             }
             ui.label(
-                RichText::new(crate::GREETING)
+                RichText::new(crate::ui::TAGLINE)
                     .size(11.0)
                     .color(palette.text_dim)
                     .italics(),
@@ -180,9 +187,9 @@ fn sidebar(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
         ui.add_space(6.0);
         ui.label(
             RichText::new(if app.listening {
-                "ĐANG LẮNG NGHE — vỗ tay 2 lần để gọi"
+                "LISTENING — clap twice to wake"
             } else {
-                "Ẩn trong tray — vỗ tay 2 lần để mở"
+                "Hidden in the tray — clap twice to open"
             })
             .size(10.0)
             .color(if app.listening { palette.accent } else { palette.text_dim }),
@@ -196,10 +203,10 @@ fn sidebar(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
         ui.add_space(4.0);
 
         for (tab, label, hint) in [
-            (Tab::Console, "🖥  CORE", "Tra cứu nhanh, có trích dẫn"),
-            (Tab::Research, "🔬  DEEP RESEARCH", "Báo cáo nhiều vòng, đa nguồn"),
-            (Tab::Analysis, "🧠  NEED ANALYSIS", "Ultron hiểu ngài cần gì"),
-            (Tab::Settings, "⚙  SETTINGS", "Giao diện, giọng nói, hệ thống"),
+            (Tab::Console, "🖥  CORE", "Fast lookup with citations"),
+            (Tab::Research, "🔬  DEEP RESEARCH", "Multi-round, multi-source report"),
+            (Tab::Analysis, "🧠  NEED ANALYSIS", "Ultron learns what you need"),
+            (Tab::Settings, "⚙  SETTINGS", "Appearance, voice and system"),
         ] {
             let selected = app.tab == tab;
             let color = if selected { palette.accent_hot } else { palette.text };
@@ -229,17 +236,17 @@ fn sidebar(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
         ui.label(RichText::new("SESSION").size(10.0).color(palette.accent).strong());
         ui.add_space(4.0);
         ui.label(
-            RichText::new(format!("Câu hỏi: {}", app.profile.total))
+            RichText::new(format!("Questions: {}", app.profile.total))
                 .size(10.0)
                 .color(palette.text_dim),
         );
         ui.label(
-            RichText::new(format!("Tìm kiếm: {}", app.search_log.len()))
+            RichText::new(format!("Searches: {}", app.search_log.len()))
                 .size(10.0)
                 .color(palette.text_dim),
         );
         ui.label(
-            RichText::new(format!("Trích dẫn: {}", app.total_citations()))
+            RichText::new(format!("Citations: {}", app.total_citations()))
                 .size(10.0)
                 .color(palette.text_dim),
         );
@@ -247,7 +254,7 @@ fn sidebar(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
         ui.add_space(8.0);
         if ui
             .add(
-                egui::Button::new("🔊  THỬ GIỌNG NÓI")
+                egui::Button::new("🔊  TEST VOICE")
                     .fill(palette.panel_raised)
                     .stroke(Stroke::new(1.0, palette.border)),
             )
@@ -288,7 +295,7 @@ fn console(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
             ui.add_space(8.0);
             if app.busy {
                 ui.label(
-                    RichText::new("⟳ đang tìm…")
+                    RichText::new("⟳ searching…")
                         .size(10.0)
                         .color(palette.cold),
                 );
@@ -302,14 +309,14 @@ fn console(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(egui::Button::new("🗑"))
-                    .on_hover_text("Xóa hội thoại")
+                    .on_hover_text("Clear the conversation")
                     .clicked()
                 {
                     app.clear_conversation();
                 }
                 if ui
                     .add(egui::Button::new("🎤"))
-                    .on_hover_text("Nhập bằng giọng nói")
+                    .on_hover_text("Dictate with your voice")
                     .clicked()
                 {
                     app.toggle_listening();
@@ -340,14 +347,14 @@ fn console(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                         );
                         ui.add_space(8.0);
                         ui.label(
-                            RichText::new(crate::GREETING)
+                            RichText::new(crate::ui::TAGLINE)
                                 .size(14.0)
                                 .color(palette.text)
                                 .italics(),
                         );
                         ui.label(
                             RichText::new(
-                                "Hỏi tôi bất cứ điều gì. Tôi tìm kiếm độc lập, không cần API key.",
+                                "Search the live web, or recall everything you have already collected.",
                             )
                             .size(11.0)
                             .color(palette.text_dim),
@@ -355,9 +362,13 @@ fn console(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                     });
                 }
 
-                for message in app.messages.clone() {
-                    draw_message(ui, app, palette, &message);
+                // Render the conversation without cloning the message vector on
+                // every frame: move it out temporarily, draw, then put it back.
+                let messages = std::mem::take(&mut app.messages);
+                for message in &messages {
+                    draw_message(ui, app, palette, message);
                 }
+                app.messages = messages;
             });
 
         ui.separator();
@@ -366,7 +377,7 @@ fn console(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
         ui.horizontal(|ui| {
             let response = ui.add(
                 TextEdit::singleline(&mut app.input)
-                    .hint_text("Đặt câu hỏi cho Ultron…  (Enter để gửi)")
+                    .hint_text("Ask Ultron…  (Enter to send)")
                     .desired_width(ui.available_width() - 120.0)
                     .font(egui::TextStyle::Body),
             );
@@ -387,7 +398,7 @@ fn console(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                             .fill(palette.accent.gamma_multiply(0.45))
                             .stroke(Stroke::new(1.0, palette.accent)),
                     )
-                    .on_hover_text("Dừng nghe")
+                    .on_hover_text("Stop listening")
                     .clicked()
                 {
                     app.toggle_listening();
@@ -398,7 +409,7 @@ fn console(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                         .fill(palette.panel_raised)
                         .stroke(Stroke::new(1.0, palette.border)),
                 )
-                .on_hover_text("Nói bằng tiếng Việt hoặc tiếng Anh")
+                .on_hover_text("Speak in English")
                 .clicked()
             {
                 app.toggle_listening();
@@ -409,7 +420,7 @@ fn console(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                         .fill(palette.panel_raised)
                         .stroke(Stroke::new(1.0, palette.border)),
                 )
-                .on_hover_text("Deep research (nhiều vòng, đa nguồn)")
+                .on_hover_text("Deep research (multi-round, multi-source)")
                 .clicked()
             {
                 app.deep_requested = true;
@@ -433,7 +444,7 @@ fn draw_message(
 ) {
     ui.add_space(6.0);
     let (role_text, role_color) = match message.role {
-        crate::app::Role::User => ("NGƯỜI DÙNG", palette.cold),
+        crate::app::Role::User => ("YOU", palette.cold),
         crate::app::Role::Ultron => ("ULTRON", palette.accent),
         crate::app::Role::System => ("SYSTEM", palette.text_dim),
     };
@@ -504,7 +515,7 @@ fn research(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                     .strong(),
             );
             ui.label(
-                RichText::new("fan-out đa truy vấn → thu thập → chấm điểm → báo cáo có trích dẫn")
+                RichText::new("Multi-query fan-out -> gather -> score -> cited report")
                     .size(10.0)
                     .color(palette.text_dim),
             );
@@ -514,12 +525,12 @@ fn research(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
         ui.horizontal(|ui| {
             ui.add(
                 TextEdit::singleline(&mut app.research_input)
-                    .hint_text("Câu hỏi cần nghiên cứu sâu…")
+                    .hint_text("A question to research deeply…")
                     .desired_width(ui.available_width() - 130.0),
             );
             if ui
                 .add(
-                    egui::Button::new("🔬 NGHIÊN CỨU")
+                    egui::Button::new("🔬 RESEARCH")
                         .fill(palette.accent.gamma_multiply(0.30))
                         .stroke(Stroke::new(1.0, palette.accent)),
                 )
@@ -530,19 +541,19 @@ fn research(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Vòng:").size(10.0).color(palette.text_dim));
+            ui.label(RichText::new("Rounds:").size(10.0).color(palette.text_dim));
             ui.add(
                 egui::Slider::new(&mut app.config.search.deep_rounds, 1..=4)
                     .text("rounds")
             );
-            ui.label(RichText::new("Song song:").size(10.0).color(palette.text_dim));
+            ui.label(RichText::new("Parallel:").size(10.0).color(palette.text_dim));
             ui.add(
                 egui::Slider::new(&mut app.config.search.deep_parallelism, 1..=6)
                     .text("parallel")
             );
             if ui
                 .add(
-                    egui::Button::new("⚙ NHẬT KÝ")
+                    egui::Button::new("⚙ LOG")
                         .fill(palette.panel_raised)
                         .stroke(Stroke::new(1.0, palette.border)),
                 )
@@ -561,14 +572,14 @@ fn research(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
             .show(ui, |ui| {
                 if let Some(report) = &app.report {
                     ui.label(
-                        RichText::new(format!("Câu hỏi: {}", report.question))
+                        RichText::new(format!("Question: {}", report.question))
                             .size(13.0)
                             .color(palette.accent_hot)
                             .strong(),
                     );
                     ui.label(
                         RichText::new(format!(
-                            "{} vòng • {} truy vấn phụ • {} nguồn • {} ms",
+                            "{} rounds • {} sub-queries • {} sources • {} ms",
                             report.rounds,
                             report.sub_queries.len(),
                             report.sources.len(),
@@ -594,7 +605,7 @@ fn research(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
 
                     ui.separator();
                     ui.label(
-                        RichText::new("NGUỒN ĐÃ DÙNG")
+                        RichText::new("SOURCES USED")
                             .size(10.0)
                             .color(palette.accent)
                             .strong(),
@@ -618,14 +629,15 @@ fn research(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                     ui.add_space(20.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("Chưa có báo cáo nào.")
+                            RichText::new("No report yet.")
                                 .size(13.0)
                                 .color(palette.text_dim),
                         );
                         ui.label(
                             RichText::new(
-                                "Deep research sẽ tự mở rộng câu hỏi thành nhiều truy vấn con, \
-                                 tìm trên nhiều nguồn, chấm điểm và viết báo cáo kèm trích dẫn.",
+                                "Deep research automatically expands your question into many \
+                                 sub-queries, searches across multiple sources, scores the results \
+                                 and writes a report with citations.",
                             )
                             .size(11.0)
                             .color(palette.text_dim),
@@ -651,14 +663,14 @@ fn analysis(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                     .strong(),
             );
             ui.label(
-                RichText::new("Ultron tự học nhu cầu của ngài — hoàn toàn cục bộ")
+                RichText::new("Ultron learns your needs — fully local")
                     .size(10.0)
                     .color(palette.text_dim),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(egui::Button::new("🗑"))
-                    .on_hover_text("Xóa hồ sơ")
+                    .on_hover_text("Clear profile")
                     .clicked()
                 {
                     app.reset_profile();
@@ -673,14 +685,14 @@ fn analysis(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
             .max_height(height - 120.0)
             .show(ui, |ui| {
                 ui.label(
-                    RichText::new(&app.profile.summary(&app.config.search.language))
+                    RichText::new(&app.profile.summary())
                         .size(12.0)
                         .color(palette.text),
                 );
                 ui.add_space(10.0);
 
                 ui.label(
-                    RichText::new("NHÓM NHU CẦU")
+                    RichText::new("INTEREST CLUSTERS")
                         .size(10.0)
                         .color(palette.accent)
                         .strong(),
@@ -688,7 +700,7 @@ fn analysis(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                 ui.add_space(4.0);
                 if app.profile.clusters.is_empty() {
                     ui.label(
-                        RichText::new("Chưa đủ dữ liệu — hãy đặt vài câu hỏi.")
+                        RichText::new("Not enough data yet — ask a few questions.")
                             .size(11.0)
                             .color(palette.text_dim),
                     );
@@ -703,7 +715,7 @@ fn analysis(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                         );
                         ui.label(
                             RichText::new(format!(
-                                "{} yêu cầu • {:.0}%",
+                                "{} requests • {:.0}%",
                                 cluster.count,
                                 cluster.share * 100.0
                             ))
@@ -721,7 +733,7 @@ fn analysis(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
 
                 ui.add_space(8.0);
                 ui.label(
-                    RichText::new("GHI CHÚ CỦA NGÀI")
+                    RichText::new("YOUR NOTES")
                         .size(10.0)
                         .color(palette.accent)
                         .strong(),
@@ -730,7 +742,7 @@ fn analysis(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                 ui.horizontal(|ui| {
                     ui.add(
                         TextEdit::singleline(&mut app.note_input)
-                            .hint_text("Ví dụ: dự án của tôi về robot, làm việc với Rust…")
+                            .hint_text("Example: my project is about robots, built with Rust…")
                             .desired_width(ui.available_width() - 70.0),
                     );
                     if ui
@@ -750,7 +762,7 @@ fn analysis(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
 
                 ui.add_space(10.0);
                 ui.label(
-                    RichText::new("LỊCH SỬ YÊU CẦU")
+                    RichText::new("REQUEST HISTORY")
                         .size(10.0)
                         .color(palette.accent)
                         .strong(),
@@ -800,31 +812,31 @@ fn settings(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
             .max_height(height - 90.0)
             .show(ui, |ui| {
                 // --- Appearance -------------------------------------------------
-                ui.label(RichText::new("GIAO DIỆN").size(10.0).color(palette.accent).strong());
+                ui.label(RichText::new("APPEARANCE").size(10.0).color(palette.accent).strong());
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Màu reactor (°)").size(11.0).color(palette.text));
+                    ui.label(RichText::new("Reactor hue (°)").size(11.0).color(palette.text));
                     ui.add(
                         egui::Slider::new(&mut app.config.theme.accent_hue, 0.0..=360.0)
                             .text("hue")
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Độ phát sáng").size(11.0).color(palette.text));
+                    ui.label(RichText::new("Glow intensity").size(11.0).color(palette.text));
                     ui.add(
                         egui::Slider::new(&mut app.config.theme.glow_intensity, 0.0..=1.0)
                             .text("glow")
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Mật độ lưới").size(11.0).color(palette.text));
+                    ui.label(RichText::new("Grid density").size(11.0).color(palette.text));
                     ui.add(
                         egui::Slider::new(&mut app.config.theme.grid_density, 10.0..=120.0)
                             .text("px")
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Bo góc").size(11.0).color(palette.text));
+                    ui.label(RichText::new("Corner radius").size(11.0).color(palette.text));
                     ui.add(
                         egui::Slider::new(&mut app.config.theme.panel_radius, 0.0..=14.0)
                             .text("px")
@@ -832,7 +844,7 @@ fn settings(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                 });
                 ui.checkbox(
                     &mut app.config.theme.animated_core,
-                    RichText::new("Reactor core động").size(11.0),
+                    RichText::new("Animated reactor core").size(11.0),
                 );
                 ui.checkbox(
                     &mut app.config.theme.scanlines,
@@ -840,65 +852,62 @@ fn settings(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                 );
                 ui.checkbox(
                     &mut app.config.theme.light_theme,
-                    RichText::new("Nền sáng (steel daylight)").size(11.0),
+                    RichText::new("Light theme (steel daylight)").size(11.0),
                 );
                 ui.add_space(8.0);
 
                 // --- Voice ------------------------------------------------------
-                ui.label(RichText::new("GIỌNG NÓI").size(10.0).color(palette.accent).strong());
+                ui.label(RichText::new("VOICE").size(10.0).color(palette.accent).strong());
                 ui.add_space(4.0);
                 ui.checkbox(
                     &mut app.config.tts.enabled,
-                    RichText::new("Ultron đọc câu trả lời").size(11.0),
+                    RichText::new("Ultron reads answers aloud").size(11.0),
                 );
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Tốc độ nói").size(11.0).color(palette.text));
+                    ui.label(RichText::new("Speaking rate").size(11.0).color(palette.text));
                     ui.add(
                         egui::Slider::new(&mut app.config.tts.speed, 0.6..=1.6)
                             .text("x")
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Âm lượng").size(11.0).color(palette.text));
+                    ui.label(RichText::new("Volume").size(11.0).color(palette.text));
                     ui.add(
                         egui::Slider::new(&mut app.config.tts.volume, 0.0..=1.0)
                             .text("vol")
                     );
                 });
                 ui.label(
-                    RichText::new(format!(
-                        "Giọng khả dụng: {:?}",
-                        app.tts_voices()
-                    ))
-                    .size(10.0)
-                    .color(palette.text_dim),
+                    RichText::new(format!("Available voices: {}", app.tts_voices().join(", ")))
+                        .size(10.0)
+                        .color(palette.text_dim),
                 );
                 ui.add_space(8.0);
 
                 // --- Wake word --------------------------------------------------
-                ui.label(RichText::new("TỪ ĐÁNH THỨC").size(10.0).color(palette.accent).strong());
+                ui.label(RichText::new("WAKE WORD").size(10.0).color(palette.accent).strong());
                 ui.add_space(4.0);
                 ui.checkbox(
                     &mut app.config.wake.clap_to_wake,
-                    RichText::new("Vỗ tay 2 lần để mở ứng dụng").size(11.0),
+                    RichText::new("Clap twice to open the app").size(11.0),
                 );
                 ui.checkbox(
                     &mut app.config.wake.background_listening,
-                    RichText::new("Chạy ngầm trong tray, tiếp tục nghe vỗ tay").size(11.0),
+                    RichText::new("Run hidden in the tray, keep listening for claps").size(11.0),
                 );
                 ui.checkbox(
                     &mut app.config.wake.start_minimized,
-                    RichText::new("Khởi động ở chế độ ẩn").size(11.0),
+                    RichText::new("Start in hidden mode").size(11.0),
                 );
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Ngưỡng vỗ tay").size(11.0).color(palette.text));
+                    ui.label(RichText::new("Clap threshold").size(11.0).color(palette.text));
                     ui.add(
                         egui::Slider::new(&mut app.config.wake.clap_threshold, 0.05..=0.5)
                             .text("rms")
                     );
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Khoảng cách 2 tiếng").size(11.0).color(palette.text));
+                    ui.label(RichText::new("Gap between claps").size(11.0).color(palette.text));
                     ui.add(
                         egui::Slider::new(&mut app.config.wake.clap_window_ms, 300..=2000)
                             .text("ms")
@@ -907,31 +916,10 @@ fn settings(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                 ui.add_space(8.0);
 
                 // --- Search ------------------------------------------------------
-                ui.label(RichText::new("TÌM KIẾM").size(10.0).color(palette.accent).strong());
+                ui.label(RichText::new("SEARCH").size(10.0).color(palette.accent).strong());
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Ngôn ngữ").size(11.0).color(palette.text));
-                    ui.horizontal(|ui| {
-                        if ui.selectable_label(
-                            app.config.search.language == "vi",
-                            RichText::new("Tiếng Việt").size(11.0),
-                        )
-                        .clicked()
-                        {
-                            app.config.search.language = "vi".into();
-                        }
-                        if ui.selectable_label(
-                            app.config.search.language == "en",
-                            RichText::new("English").size(11.0),
-                        )
-                        .clicked()
-                        {
-                            app.config.search.language = "en".into();
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Số kết quả").size(11.0).color(palette.text));
+                    ui.label(RichText::new("Results per query").size(11.0).color(palette.text));
                     ui.add(
                         egui::Slider::new(&mut app.config.search.max_results, 3..=20)
                             .text("n")
@@ -946,20 +934,20 @@ fn settings(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                 });
                 ui.checkbox(
                     &mut app.config.search.deep_research,
-                    RichText::new("Bật deep research mặc định").size(11.0),
+                    RichText::new("Enable deep research by default").size(11.0),
                 );
                 ui.add_space(8.0);
 
                 // --- System ------------------------------------------------------
-                ui.label(RichText::new("HỆ THỐNG").size(10.0).color(palette.accent).strong());
+                ui.label(RichText::new("SYSTEM").size(10.0).color(palette.accent).strong());
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!(
                         "ASR: {}",
                         if app.asr_ready {
-                            "sẵn sàng (Zipformer đa ngôn ngữ)"
+                            "ready (English Zipformer)"
                         } else {
-                            "chưa nạp model"
+                            "model not loaded"
                         }
                     ))
                     .size(10.5)
@@ -969,9 +957,9 @@ fn settings(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                     RichText::new(format!(
                         "TTS: {}",
                         if app.tts_ready {
-                            "sẵn sàng (Piper VITS offline)"
+                            "ready (offline Piper VITS)"
                         } else {
-                            "chưa nạp model"
+                            "model not loaded"
                         }
                     ))
                     .size(10.5)
@@ -987,7 +975,7 @@ fn settings(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                 ui.horizontal(|ui| {
                     if ui
                         .add(
-                            egui::Button::new("💾 LƯU CÀI ĐẶT")
+                            egui::Button::new("💾 SAVE SETTINGS")
                                 .fill(palette.accent.gamma_multiply(0.30))
                                 .stroke(Stroke::new(1.0, palette.accent)),
                         )
@@ -997,7 +985,7 @@ fn settings(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                     }
                     if ui
                         .add(
-                            egui::Button::new("🧪 CHẠY TỰ KIỂM TRA")
+                            egui::Button::new("🧪 RUN SELF-TEST")
                                 .fill(palette.panel_raised)
                                 .stroke(Stroke::new(1.0, palette.border)),
                         )
@@ -1007,7 +995,7 @@ fn settings(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
                     }
                     if ui
                         .add(
-                            egui::Button::new("🛑 THOÁT")
+                            egui::Button::new("🛑 QUIT")
                                 .fill(palette.panel_raised)
                                 .stroke(Stroke::new(1.0, palette.border)),
                         )

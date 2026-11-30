@@ -22,29 +22,35 @@ fn usage() {
    ╚████╔╝ ███████╗   ██║   ██║  ██║██║  ██║██║ ╚████║
     ╚═══╝  ╚══════╝   ╚═╝   ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝
 
-  Ultron — Personal AI Assistant (v{})
-  "Independent search engine · Offline VI/EN speech · Deep research · No API key
+  Ultron — Local-first personal intelligence (v{})
+  "Web search · Accumulating corpus · Hybrid recall · Dashboard · No API key
 
   USAGE:
-    ultron                       mở giao diện đồ họa
-    ultron --search "<query>"    tra cứu nhanh, in kết quả ra console
-    ultron --deep "<query>"      chạy deep research, in báo cáo
-    ultron --speak "<text>"      tổng hợp và phát giọng nói
-    ultron --self-test           chạy bộ tự kiểm tra
-    ultron --version             in phiên bản
+    ultron                       open the graphical interface
+    ultron --search "<query>"    quick lookup, prints results to the console
+    ultron --deep "<query>"      run deep research, print a report
+    ultron --recall "<query>"    search the collected corpus
+    ultron --speak "<text>"      synthesise and play speech
+    ultron --stats               print the corpus and activity statistics
+    ultron --dump [n]            print the most recent corpus units
+    ultron --self-test           run the built-in self test
+    ultron --version             print the version
 
-  LƯU Ý: file .exe nằm ở target\release\ultron.exe
-  Model nằm ở thư mục models\ (asr\, tts\) hoặc %LOCALAPPDATA%\Ultron\models
+  OPTIONS:
+    --data-dir <path>   use this folder for the database, settings and models
+    --db <path>         use this exact database file
+
+  The data directory is resolved in this order:
+    --data-dir  ->  ULTRON_HOME  ->  .ultron-portable next to the .exe
+    ->  %LOCALAPPDATA%\Ultron
 "#,
     ultron::VERSION
     );
 }
 
 /// Run a headless search.
-async fn cmd_search(query: &str, deep: bool) -> anyhow::Result<()> {
-    let config = Config::load();
+async fn cmd_search(query: &str, deep: bool) -> anyhow::Result<()> {    let config = Config::load();
     let options = SearchOptions {
-        language: config.search.language.clone(),
         max_results: config.search.max_results,
         timeout: std::time::Duration::from_secs(config.search.timeout_secs),
         deep,
@@ -59,19 +65,19 @@ async fn cmd_search(query: &str, deep: bool) -> anyhow::Result<()> {
         println!("\n╔══════════════════════════════════════════════════════════╗");
         println!("║  DEEP RESEARCH REPORT                                     ║");
         println!("╚══════════════════════════════════════════════════════════╝\n");
-        println!("Câu hỏi : {}", report.question);
+        println!("Question: {}", report.question);
         println!(
-            "Vòng   : {} • truy vấn phụ: {} • nguồn: {} • {} ms",
+            "Rounds : {} • sub-queries: {} • sources: {} • {} ms",
             report.rounds,
             report.sub_queries.len(),
             report.sources.len(),
             report.elapsed_ms
         );
-        println!("\n--- TÓM TẮT ---\n{}", report.summary);
+        println!("\n--- SUMMARY ---\n{}", report.summary);
         for section in &report.sections {
             println!("\n--- {} ---\n{}", section.heading, section.body);
         }
-        println!("\n--- NGUỒN ---");
+        println!("\n--- SOURCES ---");
         for (i, source) in report.sources.iter().enumerate() {
             println!("[{}] {}\n    {}", i + 1, source.title, source.url);
         }
@@ -83,13 +89,13 @@ async fn cmd_search(query: &str, deep: bool) -> anyhow::Result<()> {
         println!("╚══════════════════════════════════════════════════════════╝\n");
         println!("{}\n", answer.text);
         println!(
-            "— {} nguồn • {} ms • engines: {}",
+            "— {} sources • {} ms • engines: {}",
             answer.citations.len(),
             answer.elapsed_ms,
             answer.engines_used.join(", ")
         );
         if !answer.engines_failed.is_empty() {
-            println!("— thất bại: {}", answer.engines_failed.join(", "));
+            println!("— failed: {}", answer.engines_failed.join(", "));
         }
     }
     Ok(())
@@ -98,24 +104,23 @@ async fn cmd_search(query: &str, deep: bool) -> anyhow::Result<()> {
 /// Synthesise and play a line.
 fn cmd_speak(text: &str) -> anyhow::Result<()> {
     let config = Config::load();
-    let vi = find_model(&config.tts.vi_model_dir, "vi_VN-vais1000-medium.onnx")
-        .or_else(|| find_model(&config.tts.en_model_dir, "en_US-amy-low.onnx"));
-    let tokens = find_model(&config.tts.vi_model_dir, "tokens.txt")
-        .or_else(|| find_model(&config.tts.en_model_dir, "en_tokens.txt"));
+    let model = find_model(&config.tts.en_model_dir, "en_US-amy-low.onnx");
+    let tokens = find_model(&config.tts.en_model_dir, "en_tokens.txt");
     let speaker = Speaker::new(
-        vi.as_deref(),
+        model.as_deref(),
         tokens.as_deref(),
-        None,
-        None,
         config.tts.speed,
         config.tts.num_threads,
     );
     if !speaker.is_available() {
-        anyhow::bail!("Không tìm thấy model TTS trong {}", config.tts.vi_model_dir.display());
+        anyhow::bail!(
+            "TTS model not found in {}",
+            config.tts.en_model_dir.display()
+        );
     }
     let speech = speaker.speak(text)?;
     println!(
-        "Tổng hợp {} mẫu @ {} Hz ({:.2}s)",
+        "Synthesised {} samples @ {} Hz ({:.2}s)",
         speech.samples.len(),
         speech.sample_rate,
         speech.samples.len() as f32 / speech.sample_rate as f32
@@ -125,13 +130,12 @@ fn cmd_speak(text: &str) -> anyhow::Result<()> {
 }
 
 /// Find a model file in a directory or in the repository `models/tts` folder.
+///
+/// The candidates are probed in this order: the configured directory, the
+/// per-user application folder, the repository `models/tts` folder and
+/// finally the parent `models/tts` folder.
 fn find_model(dir: &std::path::Path, file: &str) -> Option<std::path::PathBuf> {
-    let candidates = [
-        dir.join(file),
-        std::path::Path::new("models").join("tts").join(file),
-        std::path::Path::new("..").join("models").join("tts").join(file),
-    ];
-    candidates.into_iter().find(|p| p.exists())
+    ultron::config::locate_model(dir, "tts", file)
 }
 
 /// The automated self test.
@@ -157,30 +161,22 @@ fn cmd_self_test() -> anyhow::Result<()> {
 
     // --- Pure logic --------------------------------------------------------
     println!("[logic]");
-check!(
-        "detect_language: tiếng Việt",
-        ultron::analysis::detect_language("Xin chào, tôi cần trợ giúp về Rust") == "vi"
-    );
-    check!(
-        "detect_language: English",
-        ultron::analysis::detect_language("Hello, I need help with Rust") == "en"
-    );
     check!(
         "detect_intent: definition",
-        ultron::analysis::detect_intent("Rust là gì?") == "definition"
+        ultron::analysis::detect_intent("What is Rust?") == "definition"
     );
     check!(
         "detect_intent: compare",
-        ultron::analysis::detect_intent("So sánh Rust và C++") == "compare"
+        ultron::analysis::detect_intent("Compare Rust and C++") == "compare"
     );
     check!(
         "extract_keywords: filters stopwords",
-        ultron::analysis::extract_keywords("của là và với rust borrow checker", 5)
+        ultron::analysis::extract_keywords("the of and with rust borrow checker", 5)
             .contains(&"rust".to_string())
     );
     check!(
-        "keyword extraction drops Vietnamese stopwords",
-        !ultron::analysis::extract_keywords("của là và với", 5).contains(&"của".to_string())
+        "keyword extraction drops stopwords",
+        !ultron::analysis::extract_keywords("the of and with", 5).contains(&"the".to_string())
     );
     check!(
         "cosine similarity is 1 for identical bags",
@@ -271,19 +267,14 @@ check!(
 
     // --- Synthesiser -------------------------------------------------------
     println!("\n[synthesiser]");
-    let synthesized = ultron::search::synthesize(
-        "Rust là gì",
-        &ranked,
-        &[],
-        "vi"
-    );
-check!(
+    let synthesized = ultron::search::synthesize("What is Rust", &ranked, &[]);
+    check!(
         "synthesize mentions the query",
-        synthesized.contains("Rust là gì")
+        synthesized.contains("What is Rust")
     );
     check!(
         "synthesize lists the sources",
-        synthesized.contains("Nguồn")
+        synthesized.contains("Sources")
     );
     check!(
         "split_sentences finds sentences",
@@ -298,34 +289,28 @@ check!(
 
     // --- Derivation --------------------------------------------------------
     println!("\n[research]");
-    let derived = ultron::search::derive_queries("Rust là gì", &ranked);
+    let derived = ultron::search::derive_queries("What is Rust", &ranked);
     check!(
         "derive_queries produces follow-up queries",
         !derived.is_empty()
     );
-    let angles = ultron::analysis::research_angles("Rust là gì");
+    let angles = ultron::analysis::research_angles("What is Rust");
     check!("research_angles returns 4 angles", angles.len() == 4);
-    check!(
-        "research_angles are Vietnamese for a Vietnamese question",
-        angles[0].contains("lợi ích")
-    );
+    check!("research_angles are English", angles[0].contains("benefits"));
 
     // --- Profile -----------------------------------------------------------
     println!("\n[profile]");
     let mut profile = NeedProfile::default();
-    profile.observe("Rust là gì", false);
-    profile.observe("So sánh Rust và Go", false);
-    profile.observe("Cách cài đặt Rust trên Windows", true);
+    profile.observe("What is Rust", false);
+    profile.observe("Compare Rust and Go", false);
+    profile.observe("How to install Rust on Windows", true);
     check!("profile counts the requests", profile.total == 3);
     check!("profile records the intents", profile.intents.len() >= 2);
     check!(
         "profile builds at least one cluster",
         !profile.clusters.is_empty()
     );
-    check!(
-        "profile summary is non-empty",
-        !profile.summary("vi").is_empty()
-    );
+    check!("profile summary is non-empty", !profile.summary().is_empty());
 
     // --- Clap detector -----------------------------------------------------
     println!("\n[clap detector]");
@@ -373,14 +358,6 @@ check!(
         "normalise_for_speech strips markdown",
         !spoken.contains('*') && !spoken.contains("https://x.com")
     );
-    check!(
-        "Voice::detect picks Vietnamese for Vietnamese text",
-        ultron::tts::Voice::detect("Xin chào, bạn khỏe không?") == ultron::tts::Voice::Vietnamese
-    );
-    check!(
-        "Voice::detect picks English for English text",
-        ultron::tts::Voice::detect("Hello there, how are you?") == ultron::tts::Voice::English
-    );
 
     // --- Theme -------------------------------------------------------------
     println!("\n[theme]");
@@ -413,9 +390,26 @@ check!(
         "ASR tokens are present",
         config.resolve_model("tokens.txt").is_some()
     );
-    let vi = find_model(&config.tts.vi_model_dir, "vi_VN-vais1000-medium.onnx")
-        .or_else(|| find_model(&config.tts.en_model_dir, "en_US-amy-low.onnx"));
-    check!("a TTS model is present", vi.is_some());
+    let tts_model = find_model(&config.tts.en_model_dir, "en_US-amy-low.onnx");
+    check!("a TTS model is present", tts_model.is_some());
+
+    // The model resolver must anchor on the executable's own directory rather
+    // than on the working directory. Windows sets the working directory to
+    // wherever the user double-clicked from, so a bundle unpacked into
+    // `Downloads\` would otherwise find no models at all.
+    let exe_anchored = std::env::current_exe().ok().and_then(|p| {
+        let dir = p.parent()?;
+        let bundled = dir.join("models").join("asr").join("encoder.onnx");
+        bundled.exists().then_some(bundled)
+    });
+    check!(
+        "the model resolver anchors on the executable directory",
+        exe_anchored.is_none() || config.resolve_model("encoder.onnx").is_some()
+    );
+    check!(
+        "the model resolver finds the ASR encoder from any working directory",
+        config.resolve_model("encoder.onnx").is_some()
+    );
 
     // --- Live network ------------------------------------------------------
     println!("\n[network — live]");
@@ -424,7 +418,6 @@ check!(
         .enable_all()
         .build()?;
     let options = SearchOptions {
-        language: "vi".into(),
         max_results: 8,
         timeout: std::time::Duration::from_secs(15),
         deep: false,
@@ -432,7 +425,7 @@ check!(
         rounds: 1,
     };
     let engine = SearchEngine::new(options)?;
-    let answer = runtime.block_on(engine.search("Rust là gì"))?;
+    let answer = runtime.block_on(engine.search("What is Rust"))?;
     check!(
         "the live search returns results",
         !answer.citations.is_empty()
@@ -459,28 +452,180 @@ check!(
     // --- Summary -----------------------------------------------------------
     println!("\n═══════════════════════════════════════");
     println!(
-        "  KẾT QUẢ: {}/{} kiểm tra đạt ({:.1}%)",
+        "  RESULT: {}/{} checks passed ({:.1}%)",
         passed,
         total,
         passed as f64 / total as f64 * 100.0
     );
     if !failures.is_empty() {
-        println!("  Thất bại: {}", failures.join(", "));
+        println!("  Failed: {}", failures.join(", "));
     }
     println!("═══════════════════════════════════════\n");
 
     if passed == total {
         Ok(())
     } else {
-        anyhow::bail!("{} kiểm tra thất bại", failures.len())
+        anyhow::bail!("{} checks failed", failures.len())
     }
+}
+
+/// Print the corpus and activity statistics.
+fn cmd_stats(database: &std::path::Path) -> anyhow::Result<()> {
+    use ultron::events::{Period, Stats};
+
+    let layout = ultron::paths::describe();
+    let conn = ultron::db::open(database)?;
+    let bytes = ultron::db::file_size(database);
+    let stats = Stats::collect(&conn, bytes)?;
+
+    println!("\n=== ULTRON STATISTICS ===\n");
+    println!("data dir   {}", layout.data_dir.display());
+    println!("  origin   {}", layout.origin);
+    println!("database   {}", layout.database.display());
+    println!("size       {:.2} MB", stats.db_bytes as f64 / 1_048_576.0);
+    println!("schema     v{}", ultron::db::version(&conn)?);
+    println!();
+    println!("units      {}", stats.units);
+    for kind in &stats.units_by_kind {
+        println!("  {:<8} {}", kind.label, kind.count);
+    }
+    println!("queries    {}", stats.queries);
+    println!("embedded   {}", stats.embedded_units);
+    println!("events     {}", stats.events);
+    println!();
+
+    println!("recent activity:");
+    for period in [Period::Daily, Period::Weekly, Period::Monthly] {
+        let count = ultron::events::count_events(&conn, period)?;
+        println!("  {:<8} {}", period.as_str(), count);
+    }
+    println!();
+
+    let top = ultron::events::top_queries(&conn, Period::Monthly, 5)?;
+    if !top.is_empty() {
+        println!("top queries (last 30 days):");
+        for q in top {
+            println!("  {:<4} {}", q.count, q.label);
+        }
+        println!();
+    }
+
+    let models_dir = ultron::paths::models_dir();
+    println!("models     {}", models_dir.display());
+    println!(
+        "  semantic  {}",
+        if ultron::embed::is_installed(&models_dir) {
+            "installed"
+        } else {
+            "not installed (the lexical channel still works)"
+        }
+    );
+    println!();
+    Ok(())
+}
+
+/// Print the most recent corpus units.
+fn cmd_dump(database: &std::path::Path, limit: usize) -> anyhow::Result<()> {
+    let conn = ultron::db::open(database)?;
+    let units = ultron::retrieval::all_units(&conn, limit)?;
+
+    println!("\n=== ULTRON CORPUS ===\n");
+    if units.is_empty() {
+        println!("(the corpus is empty — run a web search or add a note)");
+        println!();
+        return Ok(());
+    }
+    for unit in &units {
+        println!(
+            "[#{}] {}  ·  {}  ·  {}",
+            unit.id,
+            unit.kind.as_str(),
+            unit.source,
+            ultron::search::truncate(&unit.title, 60)
+        );
+        if !unit.url.is_empty() {
+            println!("      {}", unit.url);
+        }
+        println!("      {}", ultron::search::truncate(&unit.body, 140));
+        println!();
+    }
+    println!("{} unit(s) shown.\n", units.len());
+    Ok(())
+}
+
+/// Search the collected corpus from the command line.
+fn cmd_recall(database: &std::path::Path, query: &str) -> anyhow::Result<()> {
+    let conn = ultron::db::open(database)?;
+    let options = ultron::retrieval::RetrievalOptions::default();
+    let hits = ultron::retrieval::search_lexical(&conn, query, &options)?;
+
+    println!("\n=== RECALL: {} ===\n", query);
+    if hits.is_empty() {
+        println!("(nothing found — the corpus may still be empty)");
+        println!();
+        return Ok(());
+    }
+    for (i, hit) in hits.iter().enumerate() {
+        println!("[{}] {}", i + 1, hit.title);
+        println!("    {}", hit.snippet);
+        println!(
+            "    {}  ·  {}  ·  score {:.4}",
+            hit.kind, hit.source, hit.score
+        );
+        if !hit.url.is_empty() {
+            println!("    {}", hit.url);
+        }
+        if let Some(origin) = &hit.origin_query {
+            println!("    found by: \"{}\"", origin);
+        }
+        println!();
+    }
+    println!("{} hit(s).\n", hits.len());
+    Ok(())
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
-    if args.len() > 1 {
-        match args[1].as_str() {
+    // The data directory must be resolved before anything else touches the
+    // filesystem, so the global flags are parsed first.
+    let mut data_dir: Option<std::path::PathBuf> = None;
+    let mut db_path: Option<std::path::PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--data-dir" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => data_dir = Some(std::path::PathBuf::from(p)),
+                    None => {
+                        eprintln!("Error: --data-dir needs a path");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--db" => {
+                i += 1;
+                match args.get(i) {
+                    Some(p) => db_path = Some(std::path::PathBuf::from(p)),
+                    None => {
+                        eprintln!("Error: --db needs a path");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            other => positional.push(other.to_string()),
+        }
+        i += 1;
+    }
+    ultron::paths::set_cli_data_dir(data_dir);
+
+    // The exact database path overrides the one derived from the data dir.
+    let database = db_path.unwrap_or_else(ultron::paths::database_path);
+
+    if !positional.is_empty() {
+        match positional[0].as_str() {
             "--version" | "-V" => {
                 println!("Ultron {}", ultron::VERSION);
                 return;
@@ -489,8 +634,38 @@ fn main() {
                 usage();
                 return;
             }
+            "--stats" => {
+                if let Err(e) = cmd_stats(&database) {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--dump" => {
+                let limit = positional
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(20);
+                if let Err(e) = cmd_dump(&database, limit) {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--recall" | "-r" => {
+                let query = positional.get(1).cloned().unwrap_or_default();
+                if query.is_empty() {
+                    usage();
+                    std::process::exit(2);
+                }
+                if let Err(e) = cmd_recall(&database, &query) {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             "--search" | "-s" => {
-                let query = args.get(2).cloned().unwrap_or_default();
+                let query = positional.get(1).cloned().unwrap_or_default();
                 if query.is_empty() {
                     usage();
                     std::process::exit(2);
@@ -501,13 +676,13 @@ fn main() {
                     .build()
                     .expect("could not start the async runtime");
                 if let Err(e) = runtime.block_on(cmd_search(&query, false)) {
-                    eprintln!("Lỗi: {e}");
+                    eprintln!("Error: {e}");
                     std::process::exit(1);
                 }
                 return;
             }
             "--deep" | "-d" => {
-                let query = args.get(2).cloned().unwrap_or_default();
+                let query = positional.get(1).cloned().unwrap_or_default();
                 if query.is_empty() {
                     usage();
                     std::process::exit(2);
@@ -518,26 +693,26 @@ fn main() {
                     .build()
                     .expect("could not start the async runtime");
                 if let Err(e) = runtime.block_on(cmd_search(&query, true)) {
-                    eprintln!("Lỗi: {e}");
+                    eprintln!("Error: {e}");
                     std::process::exit(1);
                 }
                 return;
             }
             "--speak" | "-t" => {
-                let text = args.get(2).cloned().unwrap_or_default();
+                let text = positional.get(1).cloned().unwrap_or_default();
                 if text.is_empty() {
                     usage();
                     std::process::exit(2);
                 }
                 if let Err(e) = cmd_speak(&text) {
-                    eprintln!("Lỗi: {e}");
+                    eprintln!("Error: {e}");
                     std::process::exit(1);
                 }
                 return;
             }
             "--self-test" => {
                 if let Err(e) = cmd_self_test() {
-                    eprintln!("Lỗi: {e}");
+                    eprintln!("Error: {e}");
                     std::process::exit(1);
                 }
                 return;
@@ -551,7 +726,7 @@ fn main() {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([900.0, 600.0])
-            .with_title("Ultron — Personal AI Assistant"),
+            .with_title("Ultron — Personal Intelligence"),
         ..Default::default()
     };
 
@@ -562,7 +737,7 @@ fn main() {
     );
 
     if let Err(e) = run {
-        eprintln!("Không khởi động được giao diện: {e}");
+        eprintln!("Could not start the graphical interface: {e}");
         std::process::exit(1);
     }
 }

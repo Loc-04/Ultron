@@ -2,3 +2,19 @@
 # Keep the build artefacts inside the project so the final .exe ships with
 # the source tree and nothing leaks into a temporary cache.
 target-dir = "target"
+
+# The MSVC runtime is linked statically, but *not* through `rustflags` here.
+#
+# `dumpbin /dependents ultron.exe` on a default build shows a dynamic import
+# of `VCRUNTIME140.dll` and `VCRUNTIME140_1.dll`. Those ship with Visual
+# Studio, not with Windows, so a user who merely downloads the bundle gets
+# "VCRUNTIME140.dll not found" the moment the app starts.
+#
+# Setting `[target.*] rustflags` would apply the flag to *every* crate,
+# including the procedural-macro and build-script crates. On a machine with
+# Smart App Control enabled that is fatal: each rebuilt build script is a
+# fresh unsigned binary and is blocked before it can run, which breaks
+# `cargo build` outright. Passing the flag to `cargo rustc` instead applies it
+# only to the final binary, leaving the cached dependency artefacts alone.
+#
+# See scripts/build-release.ps1 for the actual invocation.

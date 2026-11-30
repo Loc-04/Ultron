@@ -7,7 +7,7 @@
 //!    energy envelope, so it works even while the app is hidden in the tray.
 //!
 //! 2. **Streaming ASR** — a Zipformer transducer from sherpa-onnx, running
-//!    fully offline on the CPU, understanding Vietnamese *and* English.
+//!    fully offline on the CPU, understanding English only.
 //!
 //! 3. **Audio sink** — playback of the synthesised reply.
 
@@ -313,17 +313,39 @@ pub struct Recognizer {
     sample_rate: u32,
     pending: VecDeque<f32>,
     last_text: String,
+    /// Path to the BPE vocabulary file, kept alive for the recogniser's
+    /// lifetime so the model can be (re)loaded if the stream is reset.
+    bpe_vocab: std::path::PathBuf,
 }
 
 impl Recognizer {
-    /// Build a recogniser from the model files in `model_dir`.
+    /// Build a recogniser from the model files.
+    ///
+    /// `bpe_vocab` points at the `bpe.model` file of a BPE-based Zipformer
+    /// (English). When the file is missing the recogniser falls back to a
+    /// plain cjkchar-style model instead of failing.
     pub fn new(
         encoder: &std::path::Path,
         decoder: &std::path::Path,
         joiner: &std::path::Path,
         tokens: &std::path::Path,
+        bpe_vocab: &std::path::Path,
         num_threads: i32,
     ) -> Result<Self> {
+        for (label, path) in [
+            ("encoder", encoder),
+            ("decoder", decoder),
+            ("joiner", joiner),
+            ("tokens", tokens),
+        ] {
+            if !path.exists() {
+                anyhow::bail!(
+                    "ASR {label} file not found: {} — run `scripts/fetch-models.ps1` to download the models",
+                    path.display()
+                );
+            }
+        }
+
         let mut config = sherpa_onnx::OnlineRecognizerConfig::default();
         config.model_config.transducer.encoder = Some(encoder.to_string_lossy().to_string());
         config.model_config.transducer.decoder = Some(decoder.to_string_lossy().to_string());
@@ -332,6 +354,14 @@ impl Recognizer {
         config.model_config.provider = Some("cpu".into());
         config.model_config.num_threads = num_threads;
         config.model_config.debug = false;
+
+        // A BPE-based Zipformer needs the sentencepiece vocabulary; a model
+        // without one is a cjkchar model and must not receive these options.
+        if bpe_vocab.exists() {
+            config.model_config.modeling_unit = Some("bpe".into());
+            config.model_config.bpe_vocab = Some(bpe_vocab.to_string_lossy().to_string());
+        }
+
         config.enable_endpoint = true;
         config.decoding_method = Some("greedy_search".into());
         config.rule1_min_trailing_silence = 2.4;
@@ -347,12 +377,18 @@ impl Recognizer {
             sample_rate: 16000,
             pending: VecDeque::new(),
             last_text: String::new(),
+            bpe_vocab: bpe_vocab.to_path_buf(),
         })
     }
 
     /// The sample rate the model expects.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate
+    }
+
+    /// The BPE vocabulary used by the model, if any.
+    pub fn bpe_vocab(&self) -> &std::path::Path {
+        &self.bpe_vocab
     }
 
     /// Feed microphone samples and return the current partial hypothesis.

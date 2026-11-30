@@ -12,7 +12,7 @@ use crate::audio::{self, AudioEvent, AudioState};
 use crate::config::Config;
 use crate::search::{Answer, SearchEngine, SearchLog, SearchOptions, SearchResult};
 use crate::theme::UltronPalette;
-use crate::tts::{Speaker, Voice};
+use crate::tts::Speaker;
 
 /// The active tab in the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,8 +83,10 @@ pub struct UltronApp {
     pub report: Option<ResearchReport>,
     /// The search engine.
     pub engine: SearchEngine,
-    /// The speech synthesiser.
-    pub speaker: Option<Speaker>,
+    /// The speech synthesiser (shared with the background playback thread).
+    pub speaker: Option<Arc<Mutex<Speaker>>>,
+    /// Receiver of error messages produced by the background speech thread.
+    pub tts_status_rx: Option<Receiver<String>>,
     /// The speech recogniser (kept alive for the mic thread).
     pub recognizer: Option<Arc<Mutex<Option<audio::Recognizer>>>>,
     /// Shared audio state.
@@ -119,29 +121,25 @@ pub struct UltronApp {
 
 impl UltronApp {
     /// Build the application, loading models from disk.
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
         let config = Config::load();
 
         let options = SearchOptions {
-            language: config.search.language.clone(),
             max_results: config.search.max_results,
             timeout: std::time::Duration::from_secs(config.search.timeout_secs),
             deep: config.search.deep_research,
             parallelism: config.search.deep_parallelism,
             rounds: config.search.deep_rounds,
         };
-        let engine = SearchEngine::new(options).unwrap_or_else(|_| {
-            SearchEngine::new(SearchOptions::default()).expect("could not create the search engine")
+        let mut engine = SearchEngine::new(options).unwrap_or_else(|_| {
+            SearchEngine::new(SearchOptions::default())
+                .unwrap_or_else(|e| panic!("could not create the search engine: {e}"))
         });
 
         // --- speech synthesis -------------------------------------------------
-        let vi_model = find_tts_model(&config, "vi", "vi_VN-vais1000-medium.onnx");
-        let vi_tokens = find_tts_model(&config, "vi", "tokens.txt");
-        let en_model = find_tts_model(&config, "en", "en_US-amy-low.onnx");
-        let en_tokens = find_tts_model(&config, "en", "en_tokens.txt");
+        let en_model = find_tts_model(&config, "en_US-amy-low.onnx");
+        let en_tokens = find_tts_model(&config, "en_tokens.txt");
         let speaker = Speaker::new(
-            vi_model.as_deref(),
-            vi_tokens.as_deref(),
             en_model.as_deref(),
             en_tokens.as_deref(),
             config.tts.speed,
@@ -176,7 +174,12 @@ impl UltronApp {
             search_log: SearchLog::default(),
             report: None,
             engine,
-            speaker: if tts_ready { Some(speaker) } else { None },
+            speaker: if tts_ready {
+                Some(Arc::new(Mutex::new(speaker)))
+            } else {
+                None
+            },
+            tts_status_rx: None,
             recognizer: asr_ready.clone(),
             audio_state: audio_state.clone(),
             audio_rx: Some(rx),
@@ -195,22 +198,39 @@ impl UltronApp {
         };
 
         app.push_system(
-            "Sẵn sàng. Tôi có thể tìm kiếm, nghiên cứu sâu và phân tích nhu cầu của ngài — \
-             tất cả chạy nội bộ, không cần API key.",
+            "Ready. I can search, run deep research and analyse your needs — \
+             everything runs locally, no API key required.",
         );
         if !app.tts_ready {
             app.status_message = Some(
-                "Không tìm thấy model TTS. Đặt file .onnx của Piper vào thư mục models/tts."
+                "TTS model not found. Place the Piper .onnx files in the models/tts folder."
                     .to_string(),
             );
         }
         if !app.asr_ready {
             app.status_message = Some(
-                "Không tìm thấy model ASR. Đặt encoder/decoder/joiner/tokens.txt vào models/asr."
+                "ASR model not found. Place encoder/decoder/joiner/tokens.txt in the models/asr folder."
                     .to_string(),
             );
         }
+        // Keep the engine in sync with the freshly loaded configuration.
+        app.apply_config();
         app
+    }
+
+    /// Push the current search configuration into the search engine.
+    ///
+    /// The engine is created once at startup, so any change made in the
+    /// settings tab has to be pushed into it explicitly.
+    pub fn apply_config(&mut self) {
+        let options = SearchOptions {
+            max_results: self.config.search.max_results,
+            timeout: std::time::Duration::from_secs(self.config.search.timeout_secs),
+            deep: self.config.search.deep_research,
+            parallelism: self.config.search.deep_parallelism,
+            rounds: self.config.search.deep_rounds,
+        };
+        self.engine.set_options(options);
     }
 
     /// The current palette.
@@ -223,16 +243,9 @@ impl UltronApp {
     }
 
     /// The available TTS voices.
-    pub fn tts_voices(&self) -> Vec<&'static str> {
+    pub fn tts_voices(&self) -> Vec<String> {
         match &self.speaker {
-            Some(s) => s
-                .available_voices()
-                .into_iter()
-                .map(|v| match v {
-                    Voice::Vietnamese => "Tiếng Việt",
-                    Voice::English => "English",
-                })
-                .collect(),
+            Some(_) => vec!["English".to_string()],
             None => Vec::new(),
         }
     }
@@ -259,13 +272,13 @@ impl UltronApp {
     /// Clear the conversation.
     pub fn clear_conversation(&mut self) {
         self.messages.clear();
-        self.push_system("Đã xóa hội thoại.");
+        self.push_system("Conversation cleared.");
     }
 
     /// Reset the need-analysis profile.
     pub fn reset_profile(&mut self) {
         self.profile = NeedProfile::default();
-        self.push_system("Đã xóa hồ sơ nhu cầu.");
+        self.push_system("Need profile cleared.");
     }
 
     /// Add a pinned note to the profile.
@@ -277,14 +290,16 @@ impl UltronApp {
         self.profile.notes.push(note.clone());
         self.config.user_notes.push(note.clone());
         self.note_input.clear();
-        self.push_system(&format!("Đã ghi nhớ: {note}"));
+        self.push_system(&format!("Noted: {note}"));
     }
 
     /// Persist the configuration.
     pub fn save_config(&mut self) {
+        // The engine caches its options, so push the new settings into it.
+        self.apply_config();
         match self.config.save() {
-            Ok(()) => self.push_system("Đã lưu cài đặt."),
-            Err(e) => self.status_message = Some(format!("Lưu cấu hình thất bại: {e}")),
+            Ok(()) => self.push_system("Settings saved."),
+            Err(e) => self.status_message = Some(format!("Failed to save configuration: {e}")),
         }
     }
 
@@ -311,15 +326,9 @@ impl UltronApp {
 
         let engine = self.engine.clone();
         let options = self.engine.options();
-        let language = self.config.search.language.clone();
 
         let handle = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .enable_all()
-                .build()
-                .expect("could not start the async runtime");
-            runtime.block_on(async move {
+            shared_runtime().block_on(async move {
                 if deep {
                     match deep_research(&engine, &options, &query).await {
                         Ok(report) => (None, Some(report)),
@@ -336,7 +345,7 @@ impl UltronApp {
         });
 
         self.pending_handle = Some(handle);
-        self.status_message = Some(format!("Đang truy vấn… ({language})"));
+        self.status_message = Some("Searching… (en)".to_string());
     }
 
     /// Start a deep-research run.
@@ -368,15 +377,12 @@ impl UltronApp {
         options.parallelism = self.config.search.deep_parallelism.max(1);
 
         let handle = std::thread::spawn(move || {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(4)
-                .enable_all()
-                .build()
-                .expect("could not start the async runtime");
-            runtime.block_on(async move { deep_research(&engine, &options, &question).await.ok() })
+            shared_runtime().block_on(async move {
+                deep_research(&engine, &options, &question).await.ok()
+            })
         });
         self.pending_report_handle = Some(handle);
-        self.status_message = Some("Đang nghiên cứu sâu…".to_string());
+        self.status_message = Some("Deep research in progress…".to_string());
     }
 
     /// Toggle the microphone.
@@ -408,10 +414,10 @@ impl UltronApp {
                 self.mic_stream = Some(stream);
                 self.listening = true;
                 self.audio_state.listening.store(true, std::sync::atomic::Ordering::Relaxed);
-                self.status_message = Some("Đang nghe… hãy nói bằng tiếng Việt hoặc tiếng Anh.".into());
+                self.status_message = Some("Listening… speak in English.".into());
             }
             Err(e) => {
-                self.status_message = Some(format!("Không mở được microphone: {e}"));
+                self.status_message = Some(format!("Could not open the microphone: {e}"));
             }
         }
     }
@@ -423,34 +429,47 @@ impl UltronApp {
         self.audio_state.listening.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Speak the greeting.
+    /// Speak a short test phrase.
     pub fn test_voice(&mut self) {
-        let text = crate::GREETING.to_string();
+        let text = "Ultron voice check. Local text to speech is working.".to_string();
         self.speak(&text);
     }
 
     /// Speak a piece of text.
+    ///
+    /// Synthesis is expensive (roughly half a second to two seconds), so both
+    /// the synthesis and the playback happen on a background thread to keep
+    /// the UI responsive.
     pub fn speak(&mut self, text: &str) {
         if !self.config.tts.enabled {
             return;
         }
-        let Some(speaker) = self.speaker.as_ref() else {
-            self.status_message = Some("TTS chưa sẵn sàng.".into());
+        let Some(speaker) = self.speaker.clone() else {
+            self.status_message = Some("TTS is not ready.".into());
             return;
         };
         let text = text.to_string();
-        match speaker.speak(&text) {
-            Ok(speech) => {
-                let samples = speech.samples;
-                let rate = speech.sample_rate;
-                std::thread::spawn(move || {
+        let (status_tx, status_rx) = std::sync::mpsc::channel::<String>();
+        self.tts_status_rx = Some(status_rx);
+        std::thread::spawn(move || {
+            let outcome = {
+                let guard = speaker.lock();
+                match guard {
+                    Ok(s) => s.speak(&text).map_err(|e| e.to_string()),
+                    Err(_) => Err("the speech synthesiser is poisoned".to_string()),
+                }
+            };
+            match outcome {
+                Ok(speech) => {
+                    let samples = speech.samples;
+                    let rate = speech.sample_rate;
                     let _ = audio::play_samples(&samples, rate);
-                });
+                }
+                Err(e) => {
+                    let _ = status_tx.send(format!("Could not play the synthesised speech: {e}"));
+                }
             }
-            Err(e) => {
-                self.status_message = Some(format!("Không phát được giọng nói: {e}"));
-            }
-        }
+        });
     }
 
     /// Handle an audio event coming from the microphone thread.
@@ -460,7 +479,7 @@ impl UltronApp {
                 // Two claps → wake up / show the window.
                 self.hidden = false;
                 self.listening = true;
-                self.push_system("Vỗ tay ×2 — Ultron đã thức giấc.");
+                self.push_system("Two claps — Ultron is awake.");
             }
             AudioEvent::Speech(text) => {
                 self.input = text.clone();
@@ -492,15 +511,15 @@ impl UltronApp {
     /// Run the built-in self test.
     pub fn run_self_test(&mut self) {
         self.tab = Tab::Console;
-        self.push_system("Đang chạy tự kiểm tra…");
+        self.push_system("Running the self test…");
         let tts_ready = self.tts_ready;
         let asr_ready = self.asr_ready;
         let voices = self.tts_voices().len();
         self.push_system(&format!(
-            "Kết quả: TTS {} ({} giọng), ASR {}, engine sẵn sàng. Nhấn ⚡ ở ô chat để chạy truy vấn thật.",
-            if tts_ready { "OK" } else { "thiếu model" },
+            "Result: TTS {} ({} voice), ASR {}, engine ready. Press ⚡ in the chat box to run a real query.",
+            if tts_ready { "OK" } else { "model missing" },
             voices,
-            if asr_ready { "OK" } else { "thiếu model" },
+            if asr_ready { "OK" } else { "model missing" },
         ));
     }
 
@@ -517,6 +536,16 @@ impl UltronApp {
             .unwrap_or_default();
         for event in events {
             self.handle_audio_event(event);
+        }
+
+        // Drain the errors reported by the background speech thread.
+        let tts_errors: Vec<String> = self
+            .tts_status_rx
+            .as_ref()
+            .map(|rx| rx.try_iter().collect())
+            .unwrap_or_default();
+        for message in tts_errors {
+            self.status_message = Some(message);
         }
 
         // Collect a finished search.
@@ -551,7 +580,7 @@ impl UltronApp {
                 elapsed_ms: answer.elapsed_ms,
             });
             self.status_message = Some(format!(
-                "{} nguồn • {} ms • engine: {}",
+                "{} sources • {} ms • engines: {}",
                 answer.citations.len(),
                 answer.elapsed_ms,
                 answer.engines_used.join(", ")
@@ -569,7 +598,7 @@ impl UltronApp {
             self.messages.push(Message {
                 role: Role::Ultron,
                 text: format!(
-                    "Báo cáo nghiên cứu sâu về “{}” đã hoàn tất: {} nguồn, {} truy vấn phụ, {} ms.",
+                    "Deep research report on “{}” completed: {} sources, {} sub-queries, {} ms.",
                     report.question,
                     report.sources.len(),
                     report.sub_queries.len(),
@@ -579,7 +608,7 @@ impl UltronApp {
                 citations: report.sources.clone(),
                 elapsed_ms: report.elapsed_ms,
             });
-            self.status_message = Some("Nghiên cứu sâu hoàn tất.".into());
+            self.status_message = Some("Deep research complete.".into());
         }
 
         // Draw the interface.
@@ -610,22 +639,27 @@ impl eframe::App for UltronApp {
 }
 
 /// Locate a TTS model file.
-fn find_tts_model(config: &Config, lang: &str, file: &str) -> Option<std::path::PathBuf> {
-    let dir = match lang {
-        "vi" => &config.tts.vi_model_dir,
-        _ => &config.tts.en_model_dir,
-    };
-    let candidates = [
-        dir.join(file),
-        crate::config::AppPaths::Local
-            .dir()
-            .join("models")
-            .join("tts")
-            .join(file),
-        std::path::Path::new("models").join("tts").join(file),
-        std::path::Path::new("..").join("models").join("tts").join(file),
-    ];
-    candidates.into_iter().find(|p| p.exists())
+///
+/// The candidates are probed in this order: the configured English model
+/// directory, the per-user application folder, the repository `models/tts`
+/// folder and finally the parent `models/tts` folder.
+fn find_tts_model(config: &Config, file: &str) -> Option<std::path::PathBuf> {
+    config.resolve_tts_model(file)
+}
+
+/// The shared asynchronous runtime used by every background search job.
+///
+/// Creating a multi-threaded runtime for every query is expensive, so a
+/// single instance is created lazily and reused for the whole process.
+fn shared_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("could not start the async runtime")
+    })
 }
 
 /// Loads the ASR model from disk.
@@ -645,11 +679,15 @@ impl RecognizerHolder {
         let tokens = config
             .resolve_model("tokens.txt")
             .ok_or_else(|| anyhow::anyhow!("tokens.txt not found"))?;
+        // The BPE vocabulary is optional: a model without one simply falls
+        // back to a plain cjkchar-style recogniser.
+        let bpe = config.resolve_model("bpe.model").unwrap_or_else(|| tokens.clone());
         audio::Recognizer::new(
             &encoder,
             &decoder,
             &joiner,
             &tokens,
+            &bpe,
             config.asr.num_threads,
         )
     }

@@ -1,0 +1,114 @@
+# Ultron — one-command toolchain.
+#
+# `docker compose up build` builds, tests and self-tests the crate on Linux,
+# where no Application Control policy can block a freshly compiled build
+# script. The product itself still ships as a native Windows `ultron.exe`
+# (see scripts/build-release.ps1) because the GUI, the microphone and the
+# speakers are properties of the host OS.
+#
+#   docker compose up build       -> compile + test + self-test
+#   docker compose up models      -> download the offline models
+#   docker compose run --rm cli   -> run the CLI against the mounted data dir
+#   docker compose run --rm verify-> smoke-test the built binary
+#
+# The `analytics` service is optional and off by default; see note.md.
+
+services:
+  build:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: builder
+    working_dir: /build
+    volumes:
+      # The source tree is bind-mounted, so `docker compose up build` always
+      # compiles the *working* tree. Editing a file and re-running the
+      # command is a full build+test cycle without rebuilding the image.
+      - ./ultron/src:/build/src
+      - ./ultron/tests:/build/tests
+      - ./ultron/examples:/build/examples
+      - ./scripts:/build/scripts
+      # Cargo's registry cache and the target directory persist between
+      # runs, so a rebuild only recompiles what actually changed.
+      - cargo-cache:/usr/local/cargo/registry
+      - build-cache:/build/target
+      # The data directory, with the downloaded models under it. The
+      # self-test reads the models from here to verify the installation.
+      - ./data:/build/data
+    environment:
+      CARGO_TARGET_DIR: /build/target
+      # The binary depends on `libsherpa-onnx-c-api.so` and
+      # `libonnxruntime.so` at run time. The `sherpa-onnx` build script
+      # copies them next to the executable, but the dynamic loader needs
+      # to be told where to look.
+      LD_LIBRARY_PATH: /build/target/release:/build/target/sherpa-onnx-prebuilt
+      ULTRON_HOME: /build/data
+    command: >
+      bash -c "cargo build --release --locked &&
+               cargo test --release --locked &&
+               ./target/release/ultron --self-test"
+
+  verify:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    profiles: [verify]
+    volumes:
+      - ./data:/data
+    environment:
+      ULTRON_HOME: /data
+    command: ["--self-test"]
+
+  cli:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    profiles: [cli]
+    volumes:
+      - ./data:/data
+    environment:
+      ULTRON_HOME: /data
+    entrypoint: ["/usr/local/bin/ultron"]
+    stdin_open: true
+    tty: true
+
+  # Downloads the offline ASR / TTS models into ./data/models.
+  # The models are plain files, so this service only needs curl and a shell.
+  models:
+    image: curlimages/curl:8.11.1
+    profiles: [models]
+    working_dir: /models
+    volumes:
+      - ./data/models:/models
+    environment:
+      ULTRON_MODELS_DIR: /models
+    entrypoint: ["sh", "-c"]
+    command:
+      - |
+        set -e
+        base=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
+        tts=https://github.com/rhasspy/piper/releases/download/2023.11.14-2
+        get() {
+          if [ -s "$2" ]; then
+            echo "[skip] $2"
+          else
+            echo "[get ] $2"
+            curl -sSL --retry 3 --fail -o "$2" "$1"
+          fi
+        }
+        mkdir -p asr tts
+        get "$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/encoder.onnx
+        get "$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/decoder.onnx
+        get "$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/joiner.onnx
+        get "$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/tokens.txt" asr/tokens.txt
+        get "$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/bpe.model" asr/bpe.model
+        get "$tts/en/en_US-amy-low.onnx" tts/en_US-amy-low.onnx
+        get "$tts/en/en_US-amy-low.onnx.json" tts/en_US-amy-low.onnx.json
+        get "$tts/en/tokens.txt" tts/en_tokens.txt
+        echo 'models ready'
+
+volumes:
+  cargo-cache:
+  build-cache:

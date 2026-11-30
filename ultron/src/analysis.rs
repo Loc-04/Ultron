@@ -39,8 +39,6 @@ pub struct AnalysedRequest {
     pub at: i64,
     /// The original text.
     pub text: String,
-    /// Detected language (`vi` or `en`).
-    pub language: String,
     /// Extracted keywords.
     pub keywords: Vec<String>,
     /// Detected intent, e.g. `definition`, `howto`, `compare`, `news`.
@@ -69,7 +67,6 @@ pub struct NeedProfile {
 impl NeedProfile {
     /// Analyse a request and fold it into the profile.
     pub fn observe(&mut self, text: &str, deep: bool) -> AnalysedRequest {
-        let language = detect_language(text);
         let keywords = extract_keywords(text, 8);
         let intent = detect_intent(text);
 
@@ -81,7 +78,6 @@ impl NeedProfile {
         let request = AnalysedRequest {
             at: Utc::now().timestamp(),
             text: text.to_string(),
-            language: language.clone(),
             keywords: keywords.clone(),
             intent,
             deep,
@@ -91,7 +87,13 @@ impl NeedProfile {
             self.requests.remove(0);
         }
         self.total = self.requests.len();
-        self.rebuild_clusters();
+        // Debounced re-clustering: the full O(n * k) rebuild only runs when the
+        // request count hits a multiple of 10 (plus the very first request),
+        // instead of on every single request. Trade-off: the interest
+        // clusters lag by up to 10 requests rather than updating instantly.
+        if self.requests.len() == 1 || self.requests.len() % 10 == 0 {
+            self.rebuild_clusters();
+        }
         request
     }
 
@@ -163,7 +165,7 @@ impl NeedProfile {
                     label: top
                         .first()
                         .cloned()
-                        .unwrap_or_else(|| "khác".to_string()),
+                        .unwrap_or_else(|| "other".to_string()),
                     keywords: top,
                     count,
                     share: count as f32 / total,
@@ -196,20 +198,16 @@ impl NeedProfile {
     }
 
     /// A short human-readable summary of what Ultron has inferred.
-    pub fn summary(&self, language: &str) -> String {
+    pub fn summary(&self) -> String {
         if self.requests.is_empty() {
-            return if language == "vi" {
-                "Tôi chưa có đủ dữ liệu. Hãy đặt câu hỏi cho tôi — tôi sẽ học từ mỗi yêu cầu.".to_string()
-            } else {
-                "Not enough data yet. Ask me something — I learn from every request.".to_string()
-            };
+            return "Not enough data yet. Ask me something — I learn from every request.".to_string();
         }
         let top = self.top_keywords(6);
         let clusters = self
             .clusters
             .iter()
             .take(3)
-            .map(|c| format!("{} ({} lần)", c.label, c.count))
+            .map(|c| format!("{} ({}x)", c.label, c.count))
             .collect::<Vec<_>>()
             .join(", ");
         let intent = self.dominant_intent().cloned().unwrap_or_default();
@@ -218,65 +216,15 @@ impl NeedProfile {
             .map(|(k, c)| format!("{k} ({c})"))
             .collect::<Vec<_>>()
             .join(", ");
-        if language == "vi" {
-            format!(
-                "Tôi đã phân tích {} yêu cầu của ngài.\n• Chủ đề chính: {}\n• Từ khóa nổi bật: {}\n• Ý định thường gặp: {}",
-                self.total,
-                clusters,
-                keyword_list,
-                intent
-            )
-        } else {
-            format!(
-                "I have analysed {} of your requests.\n• Primary topics: {}\n• Frequent keywords: {}\n• Dominant intent: {}",
-                self.total,
-                clusters,
-                keyword_list,
-                intent
-            )
-        }
+        format!(
+            "I have analysed {} of your requests.\n• Primary topics: {}\n• Frequent keywords: {}\n• Dominant intent: {}",
+            self.total,
+            clusters,
+            keyword_list,
+            intent
+        )
     }
 }
-
-/// Detect whether a text is Vietnamese or English.
-pub fn detect_language(text: &str) -> String {
-    let vietnamese = text
-        .chars()
-        .filter(|c| {
-            matches!(
-                c,
-                'ă' | 'â' | 'đ' | 'ê' | 'ô' | 'ơ' | 'ư'
-                    | 'à' | 'á' | 'ả' | 'ã' | 'ạ'
-                    | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ'
-                    | 'ầ' | 'ấ' | 'ẩ' | 'ẫ' | 'ậ'
-                    | 'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ'
-                    | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ'
-                    | 'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị'
-                    | 'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ'
-                    | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ'
-                    | 'ờ' | 'ớ' | 'ở' | 'ỡ' | 'ợ'
-                    | 'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ'
-                    | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự'
-                    | 'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ị'
-            )
-        })
-        .count();
-    let latin = text.chars().filter(|c| c.is_ascii_alphabetic()).count();
-    if vietnamese * 4 >= latin && vietnamese > 0 {
-        "vi".to_string()
-    } else {
-        "en".to_string()
-    }
-}
-
-/// Vietnamese stop-words that carry no topical signal.
-const VI_STOPWORDS: &[&str] = &[
-    "là", "của", "và", "có", "không", "cho", "với", "các", "những", "một", "người", "tôi",
-    "bạn", "này", "đó", "gì", "thế", "nào", "được", "ra", "về", "từ", "đến", "trong", "ngoài",
-    "sau", "trước", "khi", "nếu", "như", "tại", "theo", "vì", "nên", "để", "vẫn", "rất", "cũng",
-    "đã", "đang", "sẽ", "hay", "hoặc", "cả", "các", "thì", "mà", "nào", "bao", "giờ", "đây",
-    "người", "việc", "làm", "đi", "về", "ra", "lên", "xuống", "qua",
-];
 
 /// English stop-words.
 const EN_STOPWORDS: &[&str] = &[
@@ -290,12 +238,7 @@ const EN_STOPWORDS: &[&str] = &[
 
 /// Extract the most meaningful keywords from a text.
 pub fn extract_keywords(text: &str, limit: usize) -> Vec<String> {
-    let language = detect_language(text);
-    let stop: HashSet<&str> = if language == "vi" {
-        VI_STOPWORDS.iter().copied().collect()
-    } else {
-        EN_STOPWORDS.iter().copied().collect()
-    };
+    let stop: HashSet<&str> = EN_STOPWORDS.iter().copied().collect();
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     for raw in text.split_whitespace() {
@@ -325,14 +268,32 @@ pub fn extract_keywords(text: &str, limit: usize) -> Vec<String> {
 pub fn detect_intent(text: &str) -> String {
     let lower = text.to_lowercase();
     let rules: &[(&str, &[&str])] = &[
-        ("definition", &["là gì", "định nghĩa", "define", "what is", "nghĩa là"]),
-        ("howto", &["cách", "hướng dẫn", "how to", "how do", "làm sao", "tutorial", "bước"]),
-        ("compare", &["so sánh", "khác nhau", "vs", "compare", "difference", "better"]),
-        ("news", &["mới nhất", "tin tức", "news", "latest", "hôm nay", "today", "2025", "2026"]),
-        ("code", &["code", "viết", "lập trình", "program", "function", "compile", "build"]),
-        ("recommend", &["nên", "gợi ý", "recommend", "suggest", "chọn", "best"]),
-        ("explain", &["giải thích", "explain", "tại sao", "why", "nguyên nhân"]),
-        ("price", &["giá", "mua", "price", "cost", "bao nhiêu", "chi phí"]),
+        (
+            "definition",
+            &["what is", "define", "definition", "meaning of", "what are"],
+        ),
+        (
+            "howto",
+            &["how to", "how do", "how can", "tutorial", "guide", "steps", "walkthrough"],
+        ),
+        (
+            "compare",
+            &["compare", "vs", "versus", "difference", "differences", "better than"],
+        ),
+        ("news", &["latest", "news", "today", "recent", "2025", "2026"]),
+        (
+            "code",
+            &["code", "write", "programming", "program", "function", "compile", "build"],
+        ),
+        (
+            "recommend",
+            &["should", "recommend", "suggest", "suggestion", "choose", "best", "which one"],
+        ),
+        (
+            "explain",
+            &["explain", "why", "reason", "reasons", "cause", "causes"],
+        ),
+        ("price", &["price", "cost", "how much", "pricing", "buy", "budget"]),
     ];
     for (intent, keywords) in rules {
         if keywords.iter().any(|k| lower.contains(k)) {
@@ -406,12 +367,28 @@ pub async fn deep_research(
     let mut sub_queries = primary.sub_queries.clone();
 
     // Step 2 — derived queries (deep mode already fans out inside `search`).
-    // We add one extra angle: practical implications.
+    // We add four extra angles: practical implications, examples, comparison
+    // and latest developments. All four run concurrently with `tokio::join!`
+    // so the deep-research round costs one search latency instead of four.
     let angles = research_angles(question);
-    for angle in &angles {
-        let q = format!("{question} {angle}");
-        if let Ok(extra) = engine.search(&q).await {
-            sub_queries.push(q);
+    let angle_queries: Vec<String> = angles
+        .iter()
+        .map(|angle| format!("{question} {angle}"))
+        .collect();
+    let angle_results = tokio::join!(
+        engine.search(&angle_queries[0]),
+        engine.search(&angle_queries[1]),
+        engine.search(&angle_queries[2]),
+        engine.search(&angle_queries[3]),
+    );
+    for (q, res) in angle_queries.iter().zip([
+        angle_results.0,
+        angle_results.1,
+        angle_results.2,
+        angle_results.3,
+    ]) {
+        if let Ok(extra) = res {
+            sub_queries.push(q.clone());
             for r in extra.citations {
                 if !sources.iter().any(|s| s.url == r.url) {
                     sources.push(r);
@@ -420,10 +397,18 @@ pub async fn deep_research(
         }
     }
 
-    // Step 3 — fetch the strongest pages for deeper evidence.
+    // Step 3 — fetch the strongest pages for deeper evidence. The fetches run
+    // concurrently (each one is capped at 8s and 2 MB) so a single slow host
+    // cannot serialise the whole step.
+    let page_urls: Vec<String> = sources.iter().take(8).map(|s| s.url.clone()).collect();
+    let mut handles = Vec::with_capacity(page_urls.len());
+    for url in page_urls {
+        let engine = engine.clone();
+        handles.push(tokio::spawn(async move { engine.fetch_page(&url).await }));
+    }
     let mut pages = Vec::new();
-    for source in sources.iter().take(8) {
-        if let Ok(page) = engine.fetch_page(&source.url).await {
+    for handle in handles {
+        if let Ok(Ok(page)) = handle.await {
             pages.push(page);
         }
     }
@@ -447,23 +432,13 @@ pub async fn deep_research(
 }
 
 /// Additional research angles to explore.
-pub fn research_angles(question: &str) -> Vec<String> {
-    let language = detect_language(question);
-    if language == "vi" {
-        vec![
-            "lợi ích và hạn chế".into(),
-            "ví dụ thực tế".into(),
-            "so sánh các lựa chọn".into(),
-            "xu hướng mới nhất".into(),
-        ]
-    } else {
-        vec![
-            "benefits and limitations".into(),
-            "real world examples".into(),
-            "comparison of alternatives".into(),
-            "latest developments".into(),
-        ]
-    }
+pub fn research_angles(_question: &str) -> Vec<String> {
+    vec![
+        "benefits and limitations".into(),
+        "real world examples".into(),
+        "comparison of alternatives".into(),
+        "latest developments".into(),
+    ]
 }
 
 /// One extracted piece of evidence.
@@ -538,7 +513,7 @@ pub fn build_sections(
                 .join("\n");
             let citations = items.iter().map(|e| e.url.clone()).collect();
             ResearchSection {
-                heading: format!("Nguồn: {host}"),
+                heading: format!("Source: {host}"),
                 body,
                 citations,
             }
@@ -558,7 +533,7 @@ pub fn build_sections(
         sections.insert(
             0,
             ResearchSection {
-                heading: "Tổng quan nhanh".into(),
+                heading: "Quick overview".into(),
                 body,
                 citations: best.iter().take(5).map(|r| r.url.clone()).collect(),
             },
@@ -573,14 +548,14 @@ pub fn build_sections(
 pub fn write_summary(question: &str, evidence: &[Evidence], sources: &[SearchResult]) -> String {
     if evidence.is_empty() {
         return format!(
-            "Không đủ dữ liệu để tổng hợp cho câu hỏi: {question}. Số nguồn đã thu thập: {}.",
+            "Not enough data to synthesise an answer for the question: {question}. Sources collected: {}.",
             sources.len()
         );
     }
     let mut summary = String::new();
-    summary.push_str(&format!("Câu hỏi: {question}\n\n"));
+    summary.push_str(&format!("Question: {question}\n\n"));
     summary.push_str(&format!(
-        "Đã phân tích {} đoạn trích từ {} nguồn độc lập.\n\n",
+        "Analysed {} passages from {} independent sources.\n\n",
         evidence.len(),
         sources.len()
     ));

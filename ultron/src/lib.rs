@@ -1,30 +1,38 @@
-//! Ultron — Personal AI Assistant
+//! Ultron — a local-first personal intelligence system.
 //!
-//! A fully self-contained desktop assistant:
-//!  * offline Vietnamese + English speech recognition (sherpa-onnx Zipformer)
-//!  * offline neural TTS (Piper VITS via sherpa-onnx)
-//!  * an independent metasearch engine (no API key, no external AI agent)
-//!  * a "deep research" pipeline that fans out across many queries
-//!  * a local need-analysis / memory engine
+//! Ultron searches the live web *and* everything it has ever found. Every
+//! page it fetches is chunked, embedded and stored in a single SQLite file,
+//! so the search corpus grows with use and every later search is better than
+//! the first.
 //!
-//! The GUI is themed after Ultron, the Marvel sentient robot: a dark
-//! mechanical shell, glowing crimson "omnipotence" accents, etched metal
-//! plating and a holographic reactor core.
+//!  * **Forward** — live web search (Bing / Wikipedia / Mojeek / DuckDuckGo),
+//!    no API key, no cloud.
+//!  * **Reverse** — hybrid retrieval over the accumulated corpus
+//!    (SQLite FTS5 / BM25 fused with local ONNX embeddings via RRF).
+//!
+//! Everything is local. There is no API key, no cloud dependency and no
+//! generative model anywhere in the stack.
 
 pub mod analysis;
 pub mod app;
 pub mod audio;
 pub mod config;
+pub mod db;
+pub mod embed;
+pub mod events;
+pub mod ingest;
 pub mod net;
+pub mod paths;
+pub mod retrieval;
+pub mod runtime;
+pub mod schema;
 pub mod search;
 pub mod theme;
 pub mod tts;
 pub mod ui;
+pub mod unit;
 
 pub use app::UltronApp;
 
-/// The canonical greeting Ultron speaks when it first wakes up.
-pub const GREETING: &str = "Hello sir, my pleasure to serve, what shall we do now";
-
-/// Semantic version of the assistant.
+/// Semantic version of the application.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

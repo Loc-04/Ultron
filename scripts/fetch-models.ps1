@@ -5,15 +5,14 @@
 .DESCRIPTION
     Ultron runs fully offline: the speech recogniser and the speech
     synthesiser are ONNX models that are *not* stored in the repository
-    (444 MB). This script fetches them from Hugging Face into `models/`.
+    (about 70 MB). This script fetches them from Hugging Face into `models/`.
 
     Models
     ------
-    ASR  sherpa-onnx streaming Zipformer (multilingual, vi + en)
-         csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10
-    TTS  Piper VITS
-         csukuangfj/vits-piper-vi_VN-vais1000-medium   (Vietnamese)
-         csukuangfj/vits-piper-en_US-amy-low           (English)
+    ASR  sherpa-onnx streaming Zipformer (English only)
+         csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26
+    TTS  Piper VITS — English voice only
+         csukuangfj/vits-piper-en_US-amy-low
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\fetch-models.ps1
@@ -37,22 +36,18 @@ foreach ($d in @($modelsDir, $asrDir, $ttsDir)) {
     }
 }
 
-$asrBase = 'https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10/resolve/main'
-$ttsViBase = 'https://huggingface.co/csukuangfj/vits-piper-vi_VN-vais1000-medium/resolve/main'
+$asrBase = 'https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/resolve/main'
 $ttsEnBase = 'https://huggingface.co/csukuangfj/vits-piper-en_US-amy-low/resolve/main'
 
 $downloads = @(
-    @{ Url = "$asrBase/encoder-epoch-75-avg-11-chunk-16-left-128.int8.onnx"; Dest = (Join-Path $asrDir 'encoder.onnx') }
-    @{ Url = "$asrBase/decoder-epoch-75-avg-11-chunk-16-left-128.onnx"; Dest = (Join-Path $asrDir 'decoder.onnx') }
-    @{ Url = "$asrBase/joiner-epoch-75-avg-11-chunk-16-left-128.int8.onnx"; Dest = (Join-Path $asrDir 'joiner.onnx') }
-    @{ Url = "$asrBase/tokens.txt"; Dest = (Join-Path $asrDir 'tokens.txt') }
-    @{ Url = "$asrBase/bpe.model"; Dest = (Join-Path $asrDir 'bpe.model') }
-    @{ Url = "$ttsViBase/vi_VN-vais1000-medium.onnx"; Dest = (Join-Path $ttsDir 'vi_VN-vais1000-medium.onnx') }
-    @{ Url = "$ttsViBase/vi_VN-vais1000-medium.onnx.json"; Dest = (Join-Path $ttsDir 'vi_VN-vais1000-medium.onnx.json') }
-    @{ Url = "$ttsViBase/tokens.txt"; Dest = (Join-Path $ttsDir 'tokens.txt') }
-    @{ Url = "$ttsEnBase/en_US-amy-low.onnx"; Dest = (Join-Path $ttsDir 'en_US-amy-low.onnx') }
-    @{ Url = "$ttsEnBase/en_US-amy-low.onnx.json"; Dest = (Join-Path $ttsDir 'en_US-amy-low.onnx.json') }
-    @{ Url = "$ttsEnBase/tokens.txt"; Dest = (Join-Path $ttsDir 'en_tokens.txt') }
+    @{ Kind = 'ASR'; Url = "$asrBase/encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx"; Dest = (Join-Path $asrDir 'encoder.onnx') }
+    @{ Kind = 'ASR'; Url = "$asrBase/decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx"; Dest = (Join-Path $asrDir 'decoder.onnx') }
+    @{ Kind = 'ASR'; Url = "$asrBase/joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx"; Dest = (Join-Path $asrDir 'joiner.onnx') }
+    @{ Kind = 'ASR'; Url = "$asrBase/tokens.txt"; Dest = (Join-Path $asrDir 'tokens.txt') }
+    @{ Kind = 'ASR'; Url = "$asrBase/bpe.model"; Dest = (Join-Path $asrDir 'bpe.model') }
+    @{ Kind = 'TTS'; Url = "$ttsEnBase/en_US-amy-low.onnx"; Dest = (Join-Path $ttsDir 'en_US-amy-low.onnx') }
+    @{ Kind = 'TTS'; Url = "$ttsEnBase/en_US-amy-low.onnx.json"; Dest = (Join-Path $ttsDir 'en_US-amy-low.onnx.json') }
+    @{ Kind = 'TTS'; Url = "$ttsEnBase/tokens.txt"; Dest = (Join-Path $ttsDir 'en_tokens.txt') }
 )
 
 # `curl.exe` is used on purpose: `Invoke-WebRequest` buffers large files in
@@ -81,14 +76,14 @@ Write-Host ''
 Write-Host 'ULTRON — fetching offline models' -ForegroundColor Cyan
 Write-Host ''
 
-Write-Host '[ASR] streaming Zipformer (Vietnamese + English)'
-foreach ($d in $downloads | Where-Object { $_.Url -like "$asrBase*" }) {
+Write-Host '[ASR] streaming Zipformer (English only)'
+foreach ($d in $downloads | Where-Object { $_.Kind -eq 'ASR' }) {
     Get-File -Url $d.Url -Dest $d.Dest -Force:$Force
 }
 
 Write-Host ''
-Write-Host '[TTS] Piper VITS'
-foreach ($d in $downloads | Where-Object { $_.Url -notlike "$asrBase*" }) {
+Write-Host '[TTS] Piper VITS — English'
+foreach ($d in $downloads | Where-Object { $_.Kind -eq 'TTS' }) {
     Get-File -Url $d.Url -Dest $d.Dest -Force:$Force
 }
 

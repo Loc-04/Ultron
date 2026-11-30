@@ -6,12 +6,14 @@
     Produces `dist/Ultron-<version>-win64/` containing:
 
         ultron.exe            the GUI + CLI binary
-        models/               the offline ASR / TTS models (444 MB)
-        scripts/fetch-models.ps1
+        models/               the offline ASR / TTS models (130 MB)
         README.md
         LICENSE
 
     The folder can be zipped and uploaded as a GitHub Release asset.
+
+.PARAMETER SkipModels
+    Do not run the model download; the models must already be present.
 
 .EXAMPLE
     powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
@@ -34,7 +36,7 @@ Write-Host ''
 Write-Host "ULTRON — building $version" -ForegroundColor Cyan
 Write-Host ''
 
-Write-Host '[1/4] cargo build --release'
+Write-Host '[1/5] cargo build --release'
 Push-Location $proj
 try {
     $env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
@@ -44,19 +46,21 @@ try {
     Pop-Location
 }
 
-Write-Host '[2/4] staging files'
+Write-Host '[2/5] staging files'
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
 Copy-Item (Join-Path $proj 'target\release\ultron.exe') $stage -Force
-New-Item -ItemType Directory -Path (Join-Path $stage 'scripts') -Force | Out-Null
-Copy-Item (Join-Path $root 'scripts\fetch-models.ps1') (Join-Path $stage 'scripts') -Force
+# The model-fetch script is deliberately *not* bundled. The bundle already
+# contains the models themselves, and `fetch-models.ps1` needs network access
+# to HuggingFace — which is unreachable or blocked on plenty of networks. A
+# bundled script that cannot work is worse than no script at all.
 foreach ($f in @('README.md', 'LICENSE')) {
     $p = Join-Path $root $f
     if (Test-Path $p) { Copy-Item $p $stage -Force }
 }
 
-Write-Host '[3/4] models'
+Write-Host '[3/5] models'
 if (-not $SkipModels) {
     & (Join-Path $root 'scripts\fetch-models.ps1')
 } elseif (-not (Test-Path (Join-Path $root 'models'))) {
@@ -66,7 +70,46 @@ if (Test-Path (Join-Path $root 'models')) {
     Copy-Item (Join-Path $root 'models') $stage -Recurse -Force
 }
 
-Write-Host '[4/4] checksums'
+Write-Host '[4/5] verifying the bundle'
+# Fail the build here rather than shipping a bundle that a user cannot run.
+# Every check below corresponds to a problem that has actually bitten this
+# project at least once.
+$required = @(
+    'ultron.exe',
+    'models\asr\encoder.onnx',
+    'models\asr\decoder.onnx',
+    'models\asr\joiner.onnx',
+    'models\asr\tokens.txt',
+    'models\tts\en_US-amy-low.onnx',
+    'models\tts\en_US-amy-low.onnx.json',
+    'models\tts\en_tokens.txt'
+)
+$missing = @()
+foreach ($r in $required) {
+    if (-not (Test-Path (Join-Path $stage $r))) { $missing += $r }
+}
+if ($missing.Count -gt 0) {
+    throw "the bundle is incomplete, missing:`n  - $($missing -join "`n  - ")"
+}
+Write-Host '  all required files present'
+
+# The MSVC runtime must be linked statically, otherwise a user without
+# Visual Studio gets a missing-DLL error on launch.
+$dumpbin = Get-ChildItem 'C:\Program Files*\Microsoft Visual Studio' -Recurse -Filter dumpbin.exe -ErrorAction SilentlyContinue |
+    Select-Object -First 1
+if ($dumpbin) {
+    $imports = & $dumpbin.FullName /dependents (Join-Path $stage 'ultron.exe') 2>$null | Out-String
+    $dynamic = @('VCRUNTIME140.dll', 'VCRUNTIME140_1.dll', 'MSVCP140.dll') |
+        Where-Object { $imports -match [regex]::Escape($_) }
+    if ($dynamic) {
+        throw "the MSVC runtime is not linked statically; the executable still imports $($dynamic -join ', ')"
+    }
+    Write-Host '  the MSVC runtime is statically linked'
+} else {
+    Write-Warning 'dumpbin was not found, so the static-CRT check was skipped'
+}
+
+Write-Host '[5/5] checksums'
 $exe = Get-Item (Join-Path $stage 'ultron.exe')
 $hash = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLower()
 $hash | Set-Content (Join-Path $stage 'ultron.exe.sha256') -Encoding ascii

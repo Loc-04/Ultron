@@ -195,7 +195,7 @@ fn unescape_json(text: &str) -> String {
     out
 }
 
-/// Remove breadcrumb / navigation trails such as `Trang chủ›Blog›Bài viết`.
+/// Remove breadcrumb / navigation trails such as `Home › Blog › Post`.
 fn drop_breadcrumbs(text: &str) -> String {
     const MARKERS: [char; 4] = ['›', '»', '⟩', '|'];
     let has_marker = MARKERS.iter().any(|m| text.contains(*m));

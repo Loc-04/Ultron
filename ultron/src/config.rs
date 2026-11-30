@@ -6,6 +6,25 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// The directory that contains the running executable.
+///
+/// Windows launches an application with the *current working directory* set to
+/// wherever the user happened to double-click from (`Downloads\`, the desktop,
+/// a File Explorer window …). Resolving models relative to the working
+/// directory therefore breaks the moment the bundle is unpacked anywhere but
+/// the folder the app was started from. The executable's own directory is the
+/// only stable anchor, so it is resolved once and cached.
+fn exe_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+    })
+    .as_deref()
+}
 
 /// Where the application keeps its state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,20 +37,23 @@ pub enum AppPaths {
 
 impl AppPaths {
     /// Resolve the directory for the given bucket, creating it if needed.
+    ///
+    /// Both buckets now resolve through [`crate::paths`], so the `--data-dir`
+    /// flag and the `ULTRON_HOME` environment variable apply to them too.
+    /// The distinction between "roaming" and "local" data is kept for
+    /// readability, but on this product the data directory is a single folder
+    /// that contains the database, the settings and the models.
     pub fn dir(&self) -> PathBuf {
-        let base = match self {
-            AppPaths::Data => dirs::data_dir(),
-            AppPaths::Local => dirs::data_local_dir(),
+        match self {
+            AppPaths::Data => crate::paths::data_dir(),
+            AppPaths::Local => crate::paths::data_dir(),
         }
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("Ultron");
-        let _ = std::fs::create_dir_all(&base);
-        base
     }
 }
 
 /// Speech-recognition configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AsrConfig {
     /// Directory holding encoder/decoder/joiner/tokens for the Zipformer model.
     pub model_dir: PathBuf,
@@ -52,10 +74,13 @@ impl Default for AsrConfig {
 }
 
 /// Text-to-speech configuration.
+///
+/// Unknown keys (for example the legacy `vi_model_dir`) are ignored, and a
+/// missing key falls back to its default, so an older configuration file
+/// still loads instead of resetting the whole app.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TtsConfig {
-    /// Directory of the Vietnamese Piper VITS model.
-    pub vi_model_dir: PathBuf,
     /// Directory of the English Piper VITS model.
     pub en_model_dir: PathBuf,
     /// Number of ONNX Runtime threads for synthesis.
@@ -71,7 +96,6 @@ pub struct TtsConfig {
 impl Default for TtsConfig {
     fn default() -> Self {
         Self {
-            vi_model_dir: AppPaths::Local.dir().join("models").join("tts").join("vi"),
             en_model_dir: AppPaths::Local.dir().join("models").join("tts").join("en"),
             num_threads: 2,
             speed: 1.0,
@@ -82,10 +106,14 @@ impl Default for TtsConfig {
 }
 
 /// Search engine configuration.
+///
+/// The engine is English-only, so there is no language setting any more.
+/// Unknown keys (for example the legacy `language`) are ignored and a missing
+/// key falls back to its default, so an older configuration file still loads
+/// instead of resetting the whole app.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct SearchConfig {
-    /// Preferred language for the search engines (e.g. "vi", "en").
-    pub language: String,
     /// Maximum number of results kept per query.
     pub max_results: usize,
     /// Timeout applied to a single HTTP request.
@@ -101,11 +129,10 @@ pub struct SearchConfig {
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
-            language: "vi".to_string(),
             max_results: 8,
             timeout_secs: 12,
             // The console tab is a fast lookup; deep research is opt-in via the
-            // ⚡ button or the Research tab, so it must not slow every query.
+            // lightning button or the Research tab, so it must not slow every query.
             deep_research: false,
             deep_parallelism: 3,
             deep_rounds: 2,
@@ -115,6 +142,7 @@ impl Default for SearchConfig {
 
 /// Wake-word / hotkey behaviour.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WakeConfig {
     /// Detecting two consecutive claps opens/focuses the window.
     pub clap_to_wake: bool,
@@ -145,6 +173,7 @@ impl Default for WakeConfig {
 
 /// Visual theme configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ThemeConfig {
     /// Base hue of Ultron's mechanical plating, in degrees.
     pub accent_hue: f32,
@@ -177,7 +206,11 @@ impl Default for ThemeConfig {
 }
 
 /// The complete Ultron configuration.
+///
+/// Unknown keys are ignored and missing keys fall back to their default, so a
+/// configuration file written by an older build still loads cleanly.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
 pub struct Config {
     pub asr: AsrConfig,
     pub tts: TtsConfig,
@@ -217,19 +250,41 @@ impl Config {
     /// Locate a model file, checking the configured directory first and then
     /// the repository `models/` folder (useful during development).
     pub fn resolve_model(&self, relative: &str) -> Option<PathBuf> {
-        let candidates = [
-            self.asr.model_dir.join(relative),
-            AppPaths::Local
-                .dir()
-                .join("models")
-                .join("asr")
-                .join(relative),
-            Path::new("models").join("asr").join(relative),
-            Path::new("..")
-                .join("models")
-                .join("asr")
-                .join(relative),
-        ];
-        candidates.into_iter().find(|p| p.exists())
+        locate_model(&self.asr.model_dir, "asr", relative)
     }
+
+    /// Locate a TTS model file.
+    ///
+    /// The TTS models live in a different folder than the ASR ones, so they
+    /// need their own resolver; both share the same search order.
+    pub fn resolve_tts_model(&self, relative: &str) -> Option<PathBuf> {
+        locate_model(&self.tts.en_model_dir, "tts", relative)
+    }
+}
+
+/// Search every plausible location for a model file.
+///
+/// The order is deliberate:
+///
+/// 1. the directory the user configured,
+/// 2. `<data dir>\models\<kind>` — the installed-models location, which is
+///    also where `ULTRON_HOME` and `--data-dir` point,
+/// 3. `<exe dir>\models\<kind>` — the portable bundle, which is what a
+///    downloaded and unpacked release actually uses,
+/// 4. `<exe dir>\..\models\<kind>` — the repository layout, so the app also
+///    works when started from `ultron/target/release/`.
+///
+/// The two candidates that used to be relative to the **current working
+/// directory** are deliberately gone: on Windows the working directory is
+/// whatever folder the user happened to start the app from, so resolving
+/// data against it is unreliable.
+pub fn locate_model(configured: &Path, kind: &str, relative: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
+    candidates.push(configured.join(relative));
+    candidates.push(crate::paths::models_dir().join(kind).join(relative));
+    if let Some(dir) = exe_dir() {
+        candidates.push(dir.join("models").join(kind).join(relative));
+        candidates.push(dir.join("..").join("models").join(kind).join(relative));
+    }
+    candidates.into_iter().find(|p| p.exists())
 }

@@ -12,8 +12,13 @@ _winget*.log
 
 # ── ONNX models (444 MB) — fetched by scripts/fetch-models.ps1 ─────────────
 models/
+data/
 *.onnx
 *.onnx.json
+
+# ── Local notes & planning documents (context only, never committed) ───────
+note.md
+docs/plans/
 
 # ── Editor / OS ────────────────────────────────────────────────────────────
 .vscode/
