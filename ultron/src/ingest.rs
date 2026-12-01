@@ -178,6 +178,101 @@ pub fn ingest_pages(
     Ok(total)
 }
 
+/// The outcome of storing one forward search in the corpus.
+#[derive(Debug, Clone, Default)]
+pub struct SearchIngest {
+    /// The id of the `query_log` row, if the query was logged.
+    pub query_id: Option<i64>,
+    /// What the ingestion produced.
+    pub report: IngestReport,
+    /// The number of pages that were handed to the ingestion.
+    pub pages: usize,
+}
+
+impl SearchIngest {
+    /// Whether anything at all was stored.
+    pub fn is_empty(&self) -> bool {
+        self.pages == 0
+    }
+}
+
+/// Store the result of a forward search in the corpus.
+///
+/// This is the **single entry point** through which the live web enters the
+/// corpus. Both the graphical interface and the command line call it, so the
+/// corpus grows identically no matter how Ultron is driven.
+///
+/// The order matters:
+///
+/// 1. the query is written to `query_log` first, because
+/// 2. the pages are chunked into units and linked to that query in
+///    `unit_query`, which is what lets a reverse hit answer *"which query
+///    found this?"*.
+pub fn ingest_search(
+    conn: &Connection,
+    query: &str,
+    pages: &[(String, String, String)],
+    source: &str,
+    result_count: usize,
+    elapsed_ms: u64,
+) -> Result<SearchIngest> {
+    // The query is logged even when nothing was found: "what did the user
+    // look for and what came back" is exactly the kind of thing the
+    // dashboard reports.
+    let query_id = log_query(conn, query, "web", result_count, elapsed_ms)?;
+    events::append(
+        conn,
+        EventKind::Search,
+        query,
+        serde_json::json!({
+            "results": result_count,
+            "elapsed_ms": elapsed_ms,
+            "engines": source,
+        }),
+    )?;
+
+    let report = ingest_pages(conn, pages, source, Some(query_id))?;
+    Ok(SearchIngest {
+        query_id: Some(query_id),
+        report,
+        pages: pages.len(),
+    })
+}
+
+/// Store a finished search answer in the corpus.
+///
+/// This is the bridge between the *live web* and the *corpus*: the answer
+/// knows which pages were read, and the corpus turns those pages into
+/// retrievable units with provenance.
+pub fn ingest_answer(
+    conn: &Connection,
+    query: &str,
+    answer: &crate::search::Answer,
+) -> Result<SearchIngest> {
+    let pages: Vec<(String, String, String)> = answer
+        .pages
+        .iter()
+        .map(|p| (p.title.clone(), p.url.clone(), p.text.clone()))
+        .collect();
+
+    // The engine that produced the result is the origin of the corpus unit.
+    // Several engines may have contributed, so they are joined.
+    let source = if answer.engines_used.is_empty() {
+        "web".to_string()
+    } else {
+        answer.engines_used.join("+")
+    };
+
+    ingest_search(
+        conn,
+        query,
+        &pages,
+        &source,
+        answer.citations.len(),
+        answer.elapsed_ms as u64,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +432,190 @@ mod tests {
             })
             .unwrap();
         assert_eq!(linked, report.inserted as i64);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The tests below cover the *pipeline* — the path a real forward search takes
+// from the live web into the corpus. They are deliberately written against
+// the public functions rather than against the internals, because the bug
+// this file guards against was never in the chunking: it was that nothing
+// called the chunking at all.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod pipeline_tests {
+    use super::*;
+    use crate::db;
+    use crate::retrieval::{search_lexical, RetrievalOptions};
+    use crate::schema::UnitKind;
+
+    /// A page body long enough to be chunked into several units.
+    fn long_body(topic: &str) -> String {
+        (0..40)
+            .map(|i| {
+                format!(
+                    "The {topic} approach improves throughput by reducing context switching overhead. \
+                     Measurement {i} confirms the result on modern hardware."
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn pages_for(topic: &str) -> Vec<(String, String, String)> {
+        vec![(
+            format!("The {topic} handbook"),
+            format!("https://example.test/{topic}"),
+            long_body(topic),
+        )]
+    }
+
+    #[test]
+    fn a_forward_search_is_stored_in_the_corpus() {
+        let conn = db::open_in_memory().unwrap();
+        let pages = pages_for("sqlite");
+
+        let stored = ingest_search(&conn, "sqlite fts5", &pages, "bing", 3, 120).unwrap();
+
+        assert_eq!(stored.pages, 1);
+        assert!(stored.report.inserted > 1, "a long page must be chunked");
+        assert_eq!(stored.report.duplicates, 0);
+
+        // The units exist.
+        let units: i64 = conn
+            .query_row("SELECT count(*) FROM unit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(units, stored.report.inserted as i64);
+
+        // The query was logged, with the right text and result count.
+        let (text, count): (String, i64) = conn
+            .query_row(
+                "SELECT text, result_count FROM query_log WHERE id = ?1",
+                [stored.query_id.unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(text, "sqlite fts5");
+        assert_eq!(count, 3);
+
+        // Every unit is linked to that query: this is the provenance.
+        let linked: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM unit_query WHERE query_id = ?1",
+                [stored.query_id.unwrap()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(linked, stored.report.inserted as i64);
+
+        // The event log records both the search and the capture.
+        let events: Vec<String> = conn
+            .prepare("SELECT kind FROM event ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(events.contains(&"search".to_string()));
+        assert!(events.contains(&"capture".to_string()));
+    }
+
+    #[test]
+    fn running_the_same_search_twice_stores_nothing_new() {
+        let conn = db::open_in_memory().unwrap();
+        let pages = pages_for("quantum");
+
+        let first = ingest_search(&conn, "quantum computing", &pages, "bing", 1, 80).unwrap();
+        let second = ingest_search(&conn, "quantum computing", &pages, "bing", 1, 80).unwrap();
+
+        assert!(first.report.inserted > 0);
+        assert_eq!(
+            second.report.inserted, 0,
+            "the second run must not create new units"
+        );
+        assert_eq!(second.report.duplicates, first.report.inserted);
+
+        let units: i64 = conn
+            .query_row("SELECT count(*) FROM unit", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(units, first.report.inserted as i64);
+
+        // But the second query is still logged, so the provenance grows.
+        let queries: i64 = conn
+            .query_row("SELECT count(*) FROM query_log", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(queries, 2);
+    }
+
+    #[test]
+    fn a_query_that_found_nothing_is_still_logged() {
+        let conn = db::open_in_memory().unwrap();
+        let stored = ingest_search(&conn, "obscure topic", &[], "bing", 0, 15).unwrap();
+
+        assert!(stored.is_empty());
+        assert!(stored.query_id.is_some());
+
+        let (text, count): (String, i64) = conn
+            .query_row(
+                "SELECT text, result_count FROM query_log WHERE id = ?1",
+                [stored.query_id.unwrap()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(text, "obscure topic");
+        assert_eq!(count, 0);
+    }
+
+    #[test]
+    fn a_stored_page_can_be_found_again_by_a_reverse_search() {
+        let conn = db::open_in_memory().unwrap();
+        let pages = pages_for("pod eviction");
+        ingest_search(&conn, "kubernetes pod eviction", &pages, "bing", 1, 90).unwrap();
+
+        // The FTS index is external-content, so it has to be rebuilt for the
+        // newly inserted rows to become visible. The application does this
+        // when it opens the database.
+        conn.execute_batch("INSERT INTO unit_fts(unit_fts) VALUES('rebuild');")
+            .unwrap();
+
+        let hits = search_lexical(&conn, "pod eviction", &RetrievalOptions::default()).unwrap();
+        assert!(!hits.is_empty(), "the stored page must be retrievable");
+
+        // And the hit knows which query found it.
+        let origin = hits[0].origin_query.as_deref();
+        assert_eq!(origin, Some("kubernetes pod eviction"));
+    }
+
+    #[test]
+    fn an_empty_corpus_returns_no_hits_instead_of_erroring() {
+        let conn = db::open_in_memory().unwrap();
+        let hits = search_lexical(&conn, "anything", &RetrievalOptions::default()).unwrap();
+        assert!(hits.is_empty());
+    }
+
+    #[test]
+    fn notes_and_memos_are_both_findable_by_their_kind() {
+        let conn = db::open_in_memory().unwrap();
+        ingest_note(&conn, "Grocery", "buy milk and bread and eggs").unwrap();
+        ingest_memo(&conn, "Remember to call the dentist tomorrow morning").unwrap();
+        conn.execute_batch("INSERT INTO unit_fts(unit_fts) VALUES('rebuild');")
+            .unwrap();
+
+        let options = RetrievalOptions {
+            kind_filter: Some(UnitKind::Note.as_str().to_string()),
+            ..RetrievalOptions::default()
+        };
+        let notes = search_lexical(&conn, "milk bread", &options).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, "note");
+
+        let options = RetrievalOptions {
+            kind_filter: Some(UnitKind::Memo.as_str().to_string()),
+            ..RetrievalOptions::default()
+        };
+        let memos = search_lexical(&conn, "dentist", &options).unwrap();
+        assert_eq!(memos.len(), 1);
+        assert_eq!(memos[0].kind, "memo");
     }
 }

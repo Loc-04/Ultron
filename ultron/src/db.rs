@@ -89,6 +89,19 @@ pub fn migrate(conn: &Connection) -> Result<()> {
         tx.execute_batch(&format!("PRAGMA user_version = {}", from + 1))?;
     }
     tx.commit()?;
+
+    // The FTS5 index is external-content, so it does not follow the `unit`
+    // table on its own. The triggers installed by the migration keep it in
+    // sync from now on, but an index that was written *before* the triggers
+    // existed is still stale — and a stale index is invisible: every count
+    // is right and every search comes back empty.
+    //
+    // Rebuilding is cheap for a personal-sized corpus and makes the
+    // upgrade self-healing.
+    if current < 2 {
+        rebuild_fts(conn)?;
+    }
+
     Ok(())
 }
 
@@ -217,6 +230,115 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hits, 1, "the external-content index must answer queries");
+    }
+
+    #[test]
+    fn the_lexical_index_follows_the_unit_table_on_its_own() {
+        // This is the regression test for the bug that made the corpus
+        // invisible: an external-content FTS5 table does not follow the
+        // table it indexes unless the triggers say so. Without them every
+        // unit count was correct and every search came back empty.
+        let conn = open_in_memory().unwrap();
+
+        conn.execute(
+            "INSERT INTO unit(kind, title, url, body, source, created_at, content_hash)
+             VALUES ('web', 'Kubernetes', 'https://k8s.io', 'Pod eviction respects disruption budgets.', 'bing', 1, 'h1')",
+            [],
+        )
+        .unwrap();
+
+        let hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM unit_fts WHERE unit_fts MATCH 'eviction'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1, "an insert must be indexed immediately");
+
+        // A delete must remove the row from the index as well.
+        conn.execute("DELETE FROM unit WHERE content_hash = 'h1'", [])
+            .unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM unit_fts WHERE unit_fts MATCH 'eviction'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 0, "a delete must remove the row from the index");
+
+        // And an update must replace the indexed text.
+        conn.execute(
+            "INSERT INTO unit(kind, title, url, body, source, created_at, content_hash)
+             VALUES ('web', 'K', 'u', 'first body', 'bing', 1, 'h2')",
+            [],
+        )
+        .unwrap();
+        conn.execute("UPDATE unit SET body = 'second body' WHERE content_hash = 'h2'", [])
+            .unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM unit_fts WHERE unit_fts MATCH 'second'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1, "an update must be reindexed");
+        let hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM unit_fts WHERE unit_fts MATCH 'first'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 0, "the old text must be gone from the index");
+    }
+
+    #[test]
+    fn a_database_written_before_the_triggers_is_repaired_on_open() {
+        // A database at schema v1 has units but no index. Opening it with a
+        // v2 build must repair the index, rather than leaving the corpus
+        // silently unsearchable.
+        let conn = open_in_memory().unwrap();
+
+        // Drop the triggers and rewind the version, which is exactly the
+        // state a database written by a v1 build is in.
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS trg_unit_ai;
+             DROP TRIGGER IF EXISTS trg_unit_ad;
+             DROP TRIGGER IF EXISTS trg_unit_au;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO unit(kind, title, url, body, source, created_at, content_hash)
+             VALUES ('web', 'Legacy', 'u', 'a body written before the triggers existed', 'bing', 1, 'legacy')",
+            [],
+        )
+        .unwrap();
+
+        // The index is empty: the unit was inserted without a trigger.
+        let hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM unit_fts WHERE unit_fts MATCH 'triggers'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 0);
+
+        // Migrating repairs it.
+        migrate(&conn).unwrap();
+        let hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM unit_fts WHERE unit_fts MATCH 'triggers'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 1, "the upgrade must rebuild a stale index");
     }
 
     #[test]

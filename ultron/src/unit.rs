@@ -349,6 +349,141 @@ mod tests {
         assert!(chunks[0].contains("bare words"));
     }
 
+    // --- Output quality ----------------------------------------------------
+    //
+    // The tests above check *how* the chunker behaves. The ones below check
+    // *what* it produces, because a chunk that is technically correct but
+    // reads badly is a bad corpus unit: it is what a reverse search will
+    // show the user.
+
+    #[test]
+    fn a_chunk_starts_on_a_word_boundary() {
+        let text = (0..50)
+            .map(|i| format!("Sentence number {i} carries a reasonable amount of text."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let chunks = chunk_text(&text, CHUNK_TARGET, CHUNK_OVERLAP);
+        assert!(chunks.len() > 1);
+
+        for (i, chunk) in chunks.iter().enumerate() {
+            let first_word = chunk.split_whitespace().next().unwrap_or("");
+            assert!(!first_word.is_empty(), "chunk {i} must not be empty");
+
+            // The word must occur in the source text at a word boundary.
+            // If it only ever occurred *inside* another word, the chunk
+            // would have been cut in the middle of that word.
+            let on_boundary = text.match_indices(first_word).any(|(idx, _)| {
+                idx == 0 || text[..idx].chars().last().is_some_and(char::is_whitespace)
+            });
+            assert!(
+                on_boundary,
+                "chunk {i} starts mid-word: {first_word:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chunk_ends_on_a_sentence_boundary() {
+        let text = (0..50)
+            .map(|i| format!("Sentence number {i} carries a reasonable amount of text."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let chunks = chunk_text(&text, CHUNK_TARGET, CHUNK_OVERLAP);
+        assert!(chunks.len() > 1);
+
+        for (i, chunk) in chunks.iter().enumerate() {
+            let last = chunk.chars().last().unwrap();
+            assert!(
+                matches!(last, '.' | '!' | '?'),
+                "chunk {i} must end on a sentence boundary, got {last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chunk_is_neither_empty_nor_the_whole_body() {
+        let text = (0..80)
+            .map(|i| format!("Sentence number {i} carries a reasonable amount of text."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let chunks = chunk_text(&text, CHUNK_TARGET, CHUNK_OVERLAP);
+        assert!(chunks.len() > 1);
+
+        for chunk in &chunks {
+            assert!(!chunk.trim().is_empty(), "a chunk must never be empty");
+            assert!(
+                chunk.chars().count() < text.chars().count(),
+                "a chunk must be a fragment, not the whole body"
+            );
+        }
+    }
+
+    #[test]
+    fn neighbouring_chunks_share_a_meaningful_overlap() {
+        let text = (0..80)
+            .map(|i| format!("Sentence number {i} carries a reasonable amount of text."))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let chunks = chunk_text(&text, CHUNK_TARGET, CHUNK_OVERLAP);
+        assert!(chunks.len() > 1);
+
+        for pair in chunks.windows(2) {
+            // The next chunk *starts* with the tail of the previous one, so
+            // a sentence that straddles the boundary is not lost. The tail
+            // is cut on a word boundary, so it is shorter than the nominal
+            // overlap.
+            let next = pair[1].as_str();
+            let shared = (1..=next.chars().count().min(pair[0].chars().count()))
+                .rev()
+                .find(|&k| {
+                    let tail: String = pair[0].chars().skip(pair[0].chars().count() - k).collect();
+                    next.starts_with(&tail)
+                })
+                .unwrap_or(0);
+
+            assert!(
+                shared >= CHUNK_OVERLAP / 2,
+                "the chunks must overlap by roughly {CHUNK_OVERLAP} characters, got {shared}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_content_hash_is_a_sha256_digest() {
+        let hash = content_hash(UnitKind::Web, "https://x.test", "body");
+        assert_eq!(hash.len(), 64, "a SHA-256 digest is 64 hex characters");
+        assert!(
+            hash.chars().all(|c| c.is_ascii_hexdigit()),
+            "the hash must be hexadecimal: {hash}"
+        );
+    }
+
+    #[test]
+    fn the_title_and_the_url_survive_every_chunk() {
+        let conn = db::open_in_memory().unwrap();
+        let meta = UnitMeta {
+            kind: UnitKind::Web,
+            title: "The Kubernetes Handbook".into(),
+            url: "https://example.test/k8s".into(),
+            source: "bing".into(),
+            origin_at: None,
+        };
+        let text = (0..60)
+            .map(|i| format!("Paragraph {i} explains how eviction and disruption budgets work."))
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        let chunks = chunk_text(&text, CHUNK_TARGET, CHUNK_OVERLAP);
+        assert!(chunks.len() > 1);
+
+        for chunk in &chunks {
+            let (id, _) = insert_or_get(&conn, &meta, chunk).unwrap();
+            let unit = get(&conn, id).unwrap().expect("the unit must exist");
+            assert_eq!(unit.title, "The Kubernetes Handbook");
+            assert_eq!(unit.url, "https://example.test/k8s");
+        }
+    }
+
     #[test]
     fn insert_is_idempotent() {
         let conn = db::open_in_memory().unwrap();

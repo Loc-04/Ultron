@@ -83,30 +83,95 @@ pub fn decode_entities(input: &str) -> String {
 }
 
 /// Strip HTML tags from a fragment, turning it into plain text.
+///
+/// # Why the *contents* of some tags are dropped
+///
+/// A tag is not only its brackets: `<script>`, `<style>` and `<noscript>`
+/// carry **text that is not prose**. Stripping the brackets while keeping
+/// the body would pour a whole stylesheet and a whole script into the
+/// corpus, where the chunker would treat it as sentences and the search
+/// would happily return CSS selectors.
+///
+/// So those elements are removed *entirely*, content included. Everything
+/// else keeps its text.
 pub fn strip_tags(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut in_tag = false;
     let mut skip_depth = 0usize;
-    for ch in html.chars() {
-        match ch {
-            '<' => {
-                in_tag = true;
-                skip_depth += 1;
+    // The name of the element whose content is currently being dropped.
+    let mut dropping: Option<String> = None;
+    // The depth of the nested elements inside the dropped element.
+    let mut drop_depth = 0usize;
+
+    let chars: Vec<char> = html.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+
+        if ch == '<' {
+            // Read the tag name, if this is a tag at all.
+            let mut j = i + 1;
+            // A closing tag starts with a slash, which is not part of the
+            // name and has to be skipped before the name is read.
+            let is_closing = j < chars.len() && chars[j] == '/';
+            if is_closing {
+                j += 1;
             }
-            '>' => {
-                if in_tag {
-                    skip_depth = skip_depth.saturating_sub(1);
-                    if skip_depth == 0 {
-                        in_tag = false;
+            let mut name = String::new();
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '-') {
+                name.push(chars[j]);
+                j += 1;
+            }
+            let lower = name.to_ascii_lowercase();
+
+            // Does this tag open or close an element whose content is dropped?
+            let drops = matches!(lower.as_str(), "script" | "style" | "noscript");
+
+            if dropping.is_some() {
+                // Inside a dropped element: track the nesting depth.
+                if drops {
+                    if is_closing {
+                        drop_depth = drop_depth.saturating_sub(1);
+                        if drop_depth == 0 {
+                            dropping = None;
+                        }
+                    } else {
+                        drop_depth += 1;
                     }
                 }
+                // Skip the whole tag.
+                while i < chars.len() && chars[i] != '>' {
+                    i += 1;
+                }
+                i += 1;
+                continue;
             }
-            _ => {
-                if !in_tag {
-                    out.push(ch);
+
+            if drops && !is_closing {
+                dropping = Some(lower);
+                drop_depth = 1;
+                while i < chars.len() && chars[i] != '>' {
+                    i += 1;
+                }
+                i += 1;
+                continue;
+            }
+
+            in_tag = true;
+            skip_depth += 1;
+        } else if ch == '>' {
+            if in_tag {
+                skip_depth = skip_depth.saturating_sub(1);
+                if skip_depth == 0 {
+                    in_tag = false;
                 }
             }
+        } else {
+            if !in_tag && dropping.is_none() {
+                out.push(ch);
+            }
         }
+        i += 1;
     }
     decode_entities(&out)
 }
@@ -196,6 +261,17 @@ fn unescape_json(text: &str) -> String {
 }
 
 /// Remove breadcrumb / navigation trails such as `Home › Blog › Post`.
+///
+/// # Why the cut has to be careful
+///
+/// The markers are **multi-byte** characters: `›` is three bytes in UTF-8,
+/// `»` and `⟩` are three as well. Slicing at `index + 1` — the byte after
+/// the marker — lands *inside* the character and panics with *"not a char
+/// boundary"*. A single page with a breadcrumb trail is enough to crash the
+/// whole application.
+///
+/// The cut therefore has to be made at the *character* boundary that follows
+/// the marker, not at a fixed byte offset.
 fn drop_breadcrumbs(text: &str) -> String {
     const MARKERS: [char; 4] = ['›', '»', '⟩', '|'];
     let has_marker = MARKERS.iter().any(|m| text.contains(*m));
@@ -209,7 +285,12 @@ fn drop_breadcrumbs(text: &str) -> String {
         .map(|(i, _)| i)
         .next_back();
     match cut {
-        Some(i) => squash_ws(text[i + 1..].trim_start_matches([' ', '›', '»', '⟩'])),
+        Some(i) => {
+            // `i` is the byte index of the marker; the segment starts after
+            // the *whole* character.
+            let after = i + text[i..].chars().next().map(char::len_utf8).unwrap_or(1);
+            squash_ws(text[after..].trim_start_matches([' ', '›', '»', '⟩']))
+        }
         None => text.to_string(),
     }
 }
@@ -255,4 +336,100 @@ pub fn host_of(url: &str) -> String {
         .unwrap_or(without_scheme)
         .trim_start_matches("www.")
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_script_body_never_reaches_the_text() {
+        // The corpus is built from this text, and the chunker treats
+        // whatever it receives as prose. A stylesheet that leaks in becomes
+        // a corpus unit, and a search then returns CSS selectors.
+        let html = r#"
+            <html>
+            <head>
+            <style>.mw-parser-output .skin-minerva { color: #fff; }</style>
+            <script>function setVisitId(id) { window.digitalData = id; }</script>
+            </head>
+            <body><p>The actual article text lives here.</p></body>
+            </html>
+        "#;
+
+        let text = strip_tags(html);
+        assert!(text.contains("The actual article text lives here."));
+        assert!(
+            !text.contains("mw-parser-output"),
+            "the stylesheet must not survive: {text}"
+        );
+        assert!(
+            !text.contains("setVisitId"),
+            "the script must not survive: {text}"
+        );
+    }
+
+    #[test]
+    fn a_nested_script_tag_is_still_dropped_entirely() {
+        let html = "<script>if (a < b) { x('<p>not text</p>'); }</script><p>real</p>";
+        let text = strip_tags(html);
+        assert!(text.contains("real"));
+        assert!(!text.contains("not text"), "{text}");
+    }
+
+    #[test]
+    fn a_noscript_fallback_is_dropped() {
+        let html = "<noscript>Please enable JavaScript</noscript><p>real</p>";
+        let text = strip_tags(html);
+        assert!(text.contains("real"));
+        assert!(!text.contains("enable JavaScript"), "{text}");
+    }
+
+    #[test]
+    fn ordinary_tags_keep_their_text() {
+        let html = "<p>Hello <b>world</b> and <a href=\"https://x.test\">a link</a>.</p>";
+        let text = strip_tags(html);
+        assert!(text.contains("Hello"));
+        assert!(text.contains("world"));
+        assert!(text.contains("a link"));
+    }
+
+    #[test]
+    fn the_word_script_inside_a_sentence_is_kept() {
+        let html = "<p>The script language is designed to be small.</p>";
+        let text = strip_tags(html);
+        assert!(text.contains("script language"), "{text}");
+    }
+
+    #[test]
+    fn a_breadcrumb_with_a_multi_byte_marker_does_not_panic() {
+        // `›`, `»` and `⟩` are three bytes each. Cutting the string at
+        // "the byte after the marker" lands inside the character and
+        // panics — a single page with a breadcrumb trail was enough to
+        // crash the application.
+        for marker in ['›', '»', '⟩'] {
+            let html = format!("<p>Home {marker} Blog {marker} The actual article text.</p>");
+            let text = clean_text(&html);
+            assert!(
+                text.contains("The actual article text"),
+                "the marker {marker:?} broke the text: {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_breadcrumb_marker_at_the_end_of_the_text_is_handled() {
+        // The breadcrumb *is* the whole text here, so the result is empty.
+        // What matters is that it does not panic.
+        let text = clean_text("<p>Home › Blog ›</p>");
+        assert_eq!(text, "");
+    }
+
+    #[test]
+    fn a_long_text_ending_in_a_multi_byte_marker_is_handled() {
+        let filler = "lorem ipsum dolor sit amet ".repeat(500);
+        let html = format!("<p>{filler}⟩ rest of the article.</p>");
+        let text = clean_text(&html);
+        assert!(text.contains("rest of the article"), "{}", &text[..text.len().min(80)]);
+    }
 }

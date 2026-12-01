@@ -18,7 +18,7 @@
 /// The schema version this build expects.
 ///
 /// Bump this whenever [`migrations`] gains an entry.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Every migration, in order. Index `n` is applied when `user_version` is
 /// `n`, and brings it to `n + 1`.
@@ -103,6 +103,37 @@ pub fn migrations() -> Vec<&'static str> {
 
         CREATE INDEX IF NOT EXISTS idx_event_ts   ON event(ts);
         CREATE INDEX IF NOT EXISTS idx_event_kind ON event(kind);
+        "#,
+        // ---- v1 -> v2: keep the lexical index in sync ------------------------
+        //
+        // The FTS5 table is an *external content* table: it stores only the
+        // index, not the text. That saves space, but it also means the index
+        // does **not** follow the `unit` table on its own — SQLite only
+        // updates it when the application tells it to.
+        //
+        // Without the triggers below, every unit that was ever inserted was
+        // invisible to a reverse search until the index was rebuilt by
+        // hand. The corpus was written but never searchable, which is why
+        // the retrieval side of the product looked broken while every unit
+        // count was correct.
+        //
+        // The triggers make the index follow the table: an insert, an
+        // update or a delete is mirrored into the index automatically. A
+        // rebuild afterwards repairs any index that was written before this
+        // migration existed.
+        r#"
+        CREATE TRIGGER IF NOT EXISTS trg_unit_ai AFTER INSERT ON unit BEGIN
+            INSERT INTO unit_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_unit_ad AFTER DELETE ON unit BEGIN
+            INSERT INTO unit_fts(unit_fts, rowid, title, body) VALUES ('delete', old.id, old.title, old.body);
+        END;
+
+        CREATE TRIGGER IF NOT EXISTS trg_unit_au AFTER UPDATE ON unit BEGIN
+            INSERT INTO unit_fts(unit_fts, rowid, title, body) VALUES ('delete', old.id, old.title, old.body);
+            INSERT INTO unit_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
+        END;
         "#,
     ]
 }
