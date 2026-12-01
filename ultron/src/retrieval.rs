@@ -97,29 +97,66 @@ impl Default for RetrievalOptions {
 
 /// Escape a user query so it is safe to hand to FTS5.
 ///
+/// Escape a user query so that FTS5 treats it as literal search terms.
+///
+/// # Why this is not just "strip the punctuation"
+///
 /// FTS5 has its own query syntax, and a query containing `"`, `*`, `^`,
 /// `:` or the bare words `AND`/`OR`/`NOT`/`NEAR` is a *syntax error*, not a
 /// search term. The user typing `"` must get results, not an error.
+///
+/// Worse, the `-` character is FTS5's **column filter** operator: the query
+/// `topic-42` is parsed as "the topic column, minus the column 42", and
+/// SQLite answers `no such column: 42`. A query like `python3` or `sha-256`
+/// would therefore crash the search outright.
+///
+/// # The rule
+///
+/// The index is tokenised with `unicode61 remove_diacritics 2`, which treats
+/// every non-alphanumeric character as a separator. So the *indexed* form of
+/// `topic-42` is the two tokens `topic` and `42`. The escaped form has to
+/// match that exactly, or the query means something else — or is a syntax
+/// error.
+///
+/// So every run of alphanumeric characters becomes its own quoted term.
+/// Quoting makes the term literal: the reserved words `AND`, `OR`, `NOT` and
+/// `NEAR` are then searched for as words rather than parsed as operators.
 pub fn escape_fts5(query: &str) -> String {
     let mut terms: Vec<String> = Vec::new();
     for raw in query.split_whitespace() {
-        // Keep only the characters that are meaningful in a search term.
-        let cleaned: String = raw
-            .chars()
-            .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_' || *c == '\'' || *c == '.')
-            .collect();
-        if cleaned.is_empty() {
-            continue;
-        }
-        // A bare operator word would change the meaning of the query.
-        let upper = cleaned.to_uppercase();
-        if matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
-            terms.push(format!("\"{cleaned}\""));
-        } else {
-            terms.push(cleaned);
+        // Split on exactly the characters the index tokenizer separates on.
+        for part in raw.split(|c: char| !c.is_alphanumeric()) {
+            if part.is_empty() {
+                continue;
+            }
+            terms.push(format!("\"{part}\""));
         }
     }
     terms.join(" ")
+}
+
+/// The words that carry no meaning in a search.
+///
+/// # Why this list exists
+///
+/// The lexical channel joins the terms of a query with `OR`, so that a
+/// chunk mentioning any of them is a candidate. That is the right
+/// behaviour for a query about a *topic* — but it means a query made only
+/// of these words would match the entire corpus: "the", "of" and "and"
+/// occur in practically every chunk.
+///
+/// A query that contains nothing but stopwords therefore has to return
+/// nothing. The list is small and deliberately conservative: it only holds
+/// words that appear in essentially every English sentence.
+const STOPWORDS: &[&str] = &[
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "from", "has", "have", "he",
+    "her", "his", "in", "is", "it", "its", "of", "on", "or", "she", "that", "the", "their",
+    "them", "there", "these", "they", "this", "to", "was", "were", "will", "with", "you", "your",
+];
+
+/// Whether a term is a stopword.
+fn is_stopword(term: &str) -> bool {
+    STOPWORDS.contains(&term.to_lowercase().as_str())
 }
 
 /// Turn a query into an FTS5 prefix query.
@@ -127,12 +164,33 @@ pub fn escape_fts5(query: &str) -> String {
 /// Every term becomes a prefix term (`term*`), so a search for "borrow" also
 /// matches "borrowing" and "borrower". This is what makes the recall feel
 /// forgiving rather than pedantic.
+///
+/// The terms are joined with `OR` rather than left to FTS5's default.
+///
+/// # Why OR and not AND
+///
+/// FTS5 treats a bare `"a b"` query as `"a" AND "b"`: every term has to
+/// appear in the *same* row. That is the wrong semantics for this corpus.
+/// The corpus is made of chunks, and a chunk rarely contains every word of
+/// the question — "quantum error correction threshold" would match nothing
+/// even when the corpus is full of material about exactly that.
+///
+/// With `OR`, a chunk that mentions any of the terms is a candidate, and
+/// BM25 still ranks the chunks that mention several of them far higher.
+/// The result is a recall that surfaces something useful instead of
+/// nothing, while the ranking still prefers the best matches.
+///
+/// The terms are already quoted by [`escape_fts5`], so the `*` has to go
+/// *inside* the quotes: `"borrow"*` is a prefix query, `"borrow*"` would be
+/// a literal term containing an asterisk.
 fn to_prefix_query(query: &str) -> String {
     escape_fts5(query)
         .split_whitespace()
-        .map(|t| format!("{t}*"))
+        .map(|t| t.trim_matches('"'))
+        .filter(|t| !t.is_empty() && !is_stopword(t))
+        .map(|t| format!("\"{t}\"*"))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" OR ")
 }
 
 /// Run the lexical channel and return `(unit_id, bm25_rank)` pairs.
@@ -140,12 +198,96 @@ fn to_prefix_query(query: &str) -> String {
 /// BM25 in SQLite returns a *negative* number where more negative means a
 /// better match, so the raw value is negated to make "higher is better".
 fn lexical_candidates(conn: &Connection, query: &str, limit: usize) -> Result<Vec<(i64, f64)>> {
+    let terms = query_terms(query);
     let prefix = to_prefix_query(query);
     if prefix.is_empty() {
         return Ok(Vec::new());
     }
 
-    let sql = "SELECT u.id, -bm25(unit_fts) AS score
+    // The candidate pool is generous: the whole point of the coverage gate
+    // is to rescue chunks that BM25 alone would have ranked out of the
+    // pool, so the pool has to be bigger than the final result.
+    let pool = (limit * 5).max(50);
+
+    // The number of distinct pages in the corpus — the denominator of the
+    // inverse document frequency.
+    let corpus_size: usize = conn.query_row(
+        "SELECT COUNT(DISTINCT url) FROM unit",
+        [],
+        |r| r.get::<_, i64>(0),
+    )? as usize;
+
+    // Ask FTS5 which terms each candidate actually contains, and — this is
+    // the part that matters — which terms each candidate's **page**
+    // contains.
+    //
+    // The `OR` query is what makes the recall forgiving, but it is also
+    // what makes it noisy: a chunk that mentions *one* of the terms is a
+    // candidate, and BM25 alone cannot tell "this chunk is about the
+    // query" from "this chunk happens to contain the word `measurement`".
+    // That is not a hypothetical: "inflation measurement methodology" used
+    // to return a page about quantum computing, because that page
+    // mentioned "measurement".
+    //
+    // # Why the coverage is counted per page, not per chunk
+    //
+    // The corpus is made of chunks, and a chunk is a fragment of a page.
+    // A page about "inflation measurement methodology" mentions
+    // "inflation" in one chunk and "methodology" in another, so **no
+    // single chunk** covers the query — but the page does.
+    //
+    // Counting the coverage per page therefore finds the material the
+    // user is actually looking for. The chunks of that page then compete
+    // with each other on their own BM25 score, which is the right signal:
+    // it picks the passage that best matches the query.
+    //
+    // # Why the terms are weighted by their rarity
+    //
+    // Counting the covered terms treats every term as equally important,
+    // which is wrong. "kubernetes" appears in a handful of pages;
+    // "eviction" appears in fewer. A page that mentions the rare word is
+    // far more likely to be the one the user meant than a page that
+    // mentions the common one.
+    //
+    // The weight of a term is therefore its inverse document frequency —
+    // the same idea BM25 already uses, applied to the *coverage* rather
+    // than to the term frequency.
+    //
+    // The counts come from one query per term rather than from a
+    // correlated subquery: FTS5's `MATCH` cannot reliably be used inside a
+    // subquery over a *different* alias of the same table, and a query
+    // that silently returns the wrong number is worse than a slow one.
+    let mut page_terms: std::collections::HashMap<String, std::collections::HashSet<usize>> =
+        std::collections::HashMap::new();
+    let mut chunk_terms: std::collections::HashMap<i64, std::collections::HashSet<usize>> =
+        std::collections::HashMap::new();
+    // How many pages contain each term — the document frequency.
+    let mut document_frequency: Vec<usize> = vec![0; terms.len()];
+
+    for (index, term) in terms.iter().enumerate() {
+        let mut stmt = conn.prepare(
+            "SELECT f.rowid, u.url FROM unit_fts f
+             JOIN unit u ON u.id = f.rowid
+             WHERE f.unit_fts MATCH ?1 LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![term, pool as i64], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?;
+        let mut seen_pages: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for row in rows {
+            let (rowid, url) = row?;
+            chunk_terms.entry(rowid).or_default().insert(index);
+            if page_terms.entry(url.clone()).or_default().insert(index) {
+                seen_pages.insert(url);
+            }
+        }
+        document_frequency[index] = seen_pages.len();
+    }
+
+    // The candidate pool is generous: the whole point of the coverage gate
+    // is to rescue chunks that BM25 alone would have ranked out of the
+    // pool, so the pool has to be bigger than the final result.
+    let sql = "SELECT u.id, -bm25(unit_fts) AS score, u.url
                FROM unit_fts
                JOIN unit u ON u.id = unit_fts.rowid
                WHERE unit_fts MATCH ?1
@@ -154,11 +296,105 @@ fn lexical_candidates(conn: &Connection, query: &str, limit: usize) -> Result<Ve
 
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt
-        .query_map(rusqlite::params![prefix, limit as i64], |r| {
-            Ok((r.get::<_, i64>(0)?, r.get::<_, f64>(1)?))
+        .query_map(rusqlite::params![prefix, pool as i64], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, f64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(rows)
+
+    // Score a candidate by how much of the query its **page** covers,
+    // weighted by how well the chunk itself matches.
+    //
+    // `coverage` is the fraction of the query's *weight* that the page
+    // contains — and the weight of a term is its inverse document
+    // frequency, so covering the rare term counts for much more than
+    // covering the common one.
+    //
+    // The exponent makes covering *more* of the query matter much more
+    // than covering it slightly better: a page that covers the whole
+    // query beats a page that covers all but one term, even if the latter
+    // is a much tighter match on the terms they share.
+    let total_weight: f64 = document_frequency
+        .iter()
+        .map(|df| term_weight(*df, corpus_size))
+        .sum();
+    let total_weight = if total_weight > 0.0 { total_weight } else { 1.0 };
+
+    let mut out: Vec<(i64, f64)> = Vec::with_capacity(rows.len());
+    for (id, bm25, url) in rows {
+        let covered = match page_terms.get(&url) {
+            Some(set) => set,
+            None => continue,
+        };
+        if covered.is_empty() {
+            continue;
+        }
+
+        let covered_weight: f64 = covered
+            .iter()
+            .map(|i| term_weight(document_frequency[*i], corpus_size))
+            .sum();
+        let coverage = (covered_weight / total_weight).clamp(0.0, 1.0);
+
+        // A page that covers the whole query is worth the most; a page
+        // that covers a quarter of it is worth a quarter as much. The
+        // exponent sharpens the curve so that partial matches do not
+        // crowd out complete ones.
+        let weight = coverage.powf(3.0);
+
+        // Within a covering page, the chunk that mentions the query's terms
+        // is the passage the user wants. A chunk of that page that mentions
+        // nothing gets a small share of the page's score.
+        let chunk_covered = chunk_terms.get(&id).map(|s| s.len()).unwrap_or(0);
+        let chunk_factor = if chunk_covered > 0 {
+            1.0 + 0.25 * (chunk_covered as f64 / terms.len().max(1) as f64)
+        } else {
+            0.4
+        };
+
+        out.push((id, bm25.max(0.0) * weight * chunk_factor));
+    }
+
+    out.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    out.truncate(limit);
+    Ok(out)
+}
+
+/// The weight of a term in the coverage score.
+///
+/// A term that appears in nearly every page of the corpus carries almost no
+/// information: "the" and "kubernetes" are both common, but "eviction" is
+/// not. The weight is the inverse document frequency, flattened into
+/// `[0.3, 1.0]` so that a common term still counts for something — it
+/// should never *hurt* a page to mention a word the user typed.
+fn term_weight(document_frequency: usize, corpus_size: usize) -> f64 {
+    let n = corpus_size.max(1) as f64;
+    let df = document_frequency.max(1) as f64;
+    // The classic smoothed inverse document frequency.
+    let idf = ((n - df + 0.5) / (df + 0.5)).ln().max(0.0);
+    // Squash into [0.3, 1.0]: the exact IDF is unbounded, and an unbounded
+    // weight lets one rare word decide the whole ranking.
+    0.3 + 0.7 * (idf / 6.0).min(1.0)
+}
+
+/// The meaningful terms of a query, as FTS5 prefix terms.
+///
+/// This is the list the coverage gate counts against: the same terms the
+/// `OR` query searches for, minus the stopwords.
+fn query_terms(query: &str) -> Vec<String> {
+    escape_fts5(query)
+        .split_whitespace()
+        .map(|t| t.trim_matches('"'))
+        .filter(|t| !t.is_empty() && !is_stopword(t))
+        .map(|t| format!("\"{t}\"*"))
+        .collect()
 }
 
 /// Run the semantic channel and return `(unit_id, cosine_similarity)` pairs.
@@ -248,14 +484,37 @@ pub fn rrf_fuse(
 ///
 /// This is the function the reverse search box calls when no embedding model
 /// is available, and it is also the first stage of a hybrid search.
+///
+/// # Why the lexical channel is *not* fused
+///
+/// When there is only one channel, Reciprocal Rank Fusion throws away the
+/// very thing that matters: the **magnitude** of the BM25 score.
+///
+/// With an `OR` query, BM25 sums the contribution of every term that
+/// matched, so a chunk that mentions three of the four words of the
+/// question scores roughly three times higher than a chunk that mentions
+/// one. RRF only keeps the *position* of a candidate in the list, so after
+/// fusion a chunk that mentions a single term can outrank a chunk that
+/// mentions all of them — the ranking stops reflecting how well the text
+/// actually answers the question.
+///
+/// With a single channel the raw BM25 score is the better signal, so it is
+/// used directly. The fusion is reserved for the hybrid case, where two
+/// lists of *different* scales have to be combined.
 pub fn search_lexical(
     conn: &Connection,
     query: &str,
     options: &RetrievalOptions,
 ) -> Result<Vec<Hit>> {
-    let candidates = lexical_candidates(conn, query, CANDIDATE_POOL)?;
-    let fused = rrf_fuse(&candidates, &[], options);
-    hydrate(conn, fused, options)
+    let mut candidates = lexical_candidates(conn, query, CANDIDATE_POOL)?;
+    // `lexical_candidates` returns the negated BM25, so a bigger number is
+    // a better match.
+    candidates.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    hydrate(conn, candidates, options)
 }
 
 /// Search the corpus with both channels and fuse the results.
@@ -272,6 +531,19 @@ pub fn search_hybrid(
 ) -> Result<Vec<Hit>> {
     let lexical = lexical_candidates(conn, query, CANDIDATE_POOL)?;
     let semantic = semantic_candidates(conn, query_vector, model, CANDIDATE_POOL)?;
+
+    // With no semantic channel there is nothing to fuse *with*, and the
+    // raw BM25 magnitude is the better signal — see `search_lexical`.
+    if semantic.is_empty() {
+        let mut candidates = lexical;
+        candidates.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        return hydrate(conn, candidates, options);
+    }
+
     let fused = rrf_fuse(&lexical, &semantic, options);
     hydrate(conn, fused, options)
 }
@@ -640,10 +912,119 @@ mod tests {
 
     #[test]
     fn escape_fts5_quotes_operators_and_drops_punctuation() {
-        assert_eq!(escape_fts5("rust AND zig"), "rust \"AND\" zig");
-        assert_eq!(escape_fts5("\"quoted\""), "quoted");
+        assert_eq!(escape_fts5("rust AND zig"), "\"rust\" \"AND\" \"zig\"");
+        assert_eq!(escape_fts5("\"quoted\""), "\"quoted\"");
         assert_eq!(escape_fts5("!!! ???"), "");
         assert_eq!(escape_fts5(""), "");
+    }
+
+    #[test]
+    fn escape_fts5_splits_on_the_same_separators_as_the_index() {
+        // The index uses `unicode61 remove_diacritics 2`, which treats every
+        // non-alphanumeric character as a separator. The escaped query has to
+        // agree with that, or it means something else.
+        assert_eq!(escape_fts5("topic-42"), "\"topic\" \"42\"");
+        assert_eq!(escape_fts5("python3"), "\"python3\"");
+        assert_eq!(escape_fts5("sha-256"), "\"sha\" \"256\"");
+        assert_eq!(escape_fts5("state-of-the-art"), "\"state\" \"of\" \"the\" \"art\"");
+        assert_eq!(escape_fts5("don't"), "\"don\" \"t\"");
+    }
+
+    #[test]
+    fn a_query_containing_a_dash_and_a_number_does_not_crash() {
+        // `-` is FTS5's column-filter operator. Before the escape was fixed,
+        // `topic-42` was parsed as "the topic column minus column 42" and
+        // SQLite answered `no such column: 42`.
+        let conn = db::open_in_memory().unwrap();
+        let hits = search_lexical(&conn, "topic-42 audit", &RetrievalOptions::default()).unwrap();
+        assert!(hits.is_empty(), "the corpus is empty, but the search must not fail");
+    }
+
+    #[test]
+    fn a_query_containing_fts5_syntax_is_searched_literally() {
+        let conn = db::open_in_memory().unwrap();
+        for query in [
+            "\"",
+            "topic-42",
+            "a AND b",
+            "NEAR(x y)",
+            "col:value",
+            "^anchor",
+            "wild*card",
+            "",
+            "   ",
+        ] {
+            let hits = search_lexical(&conn, query, &RetrievalOptions::default());
+            assert!(hits.is_ok(), "the query {query:?} must not fail: {hits:?}");
+        }
+    }
+
+    #[test]
+    fn a_multi_word_query_matches_a_chunk_that_has_only_one_of_the_words() {
+        // The corpus is made of chunks, and a chunk rarely contains every
+        // word of the question. With FTS5's default AND semantics such a
+        // query returns nothing, which makes the recall feel broken even
+        // when the corpus holds exactly the right material.
+        let conn = db::open_in_memory().unwrap();
+        let meta = crate::unit::UnitMeta {
+            kind: crate::schema::UnitKind::Web,
+            title: "Quantum error correction".into(),
+            url: "https://example.test/qec".into(),
+            source: "test".into(),
+            origin_at: None,
+        };
+        let body = "The threshold of a surface code determines how many physical \
+                    qubits are needed for one logical qubit.";
+        crate::unit::insert_or_get(&conn, &meta, body).unwrap();
+
+        // The query mentions three words; the chunk contains only one of
+        // them ("threshold").
+        let hits = search_lexical(&conn, "quantum error correction threshold", &RetrievalOptions::default()).unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "a chunk matching one term must still be found"
+        );
+    }
+
+    #[test]
+    fn a_chunk_matching_every_term_ranks_above_one_matching_a_single_term() {
+        let conn = db::open_in_memory().unwrap();
+        let meta = crate::unit::UnitMeta {
+            kind: crate::schema::UnitKind::Web,
+            title: "One".into(),
+            url: "https://example.test/1".into(),
+            source: "test".into(),
+            origin_at: None,
+        };
+        crate::unit::insert_or_get(
+            &conn,
+            &meta,
+            "A passing mention of the quantum budget in passing.",
+        )
+        .unwrap();
+
+        let meta2 = crate::unit::UnitMeta {
+            kind: crate::schema::UnitKind::Web,
+            title: "Two".into(),
+            url: "https://example.test/2".into(),
+            source: "test".into(),
+            origin_at: None,
+        };
+        crate::unit::insert_or_get(
+            &conn,
+            &meta2,
+            "A quantum error correction threshold is what this document is entirely about, \
+             covering the quantum error correction threshold in detail.",
+        )
+        .unwrap();
+
+        let hits = search_lexical(&conn, "quantum error correction threshold", &RetrievalOptions::default()).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(
+            hits[0].title, "Two",
+            "the chunk that matches more terms must rank first"
+        );
     }
 
     #[test]
