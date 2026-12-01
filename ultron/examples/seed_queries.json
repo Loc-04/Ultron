@@ -1,0 +1,36 @@
+[
+  { "domain": "tech-trend", "query": "Rust 2025 edition release changes" },
+  { "domain": "tech-trend", "query": "WebAssembly component model proposal" },
+  { "domain": "tech-trend", "query": "LLM inference optimization techniques" },
+  { "domain": "tech-trend", "query": "small language model on-device inference" },
+  { "domain": "tech-trend", "query": "local first software architecture principles" },
+  { "domain": "tech-trend", "query": "eBPF observability networking" },
+
+  { "domain": "finance", "query": "Federal Reserve interest rate decision" },
+  { "domain": "finance", "query": "US Treasury yield curve inversion" },
+  { "domain": "finance", "query": "inflation CPI measurement methodology" },
+  { "domain": "finance", "query": "private equity fund returns IRR" },
+  { "domain": "finance", "query": "central bank monetary policy transmission" },
+  { "domain": "finance", "query": "balance sheet recession credit spread" },
+
+  { "domain": "quant", "query": "momentum factor performance backtest" },
+  { "domain": "quant", "query": "pairs trading cointegration strategy" },
+  { "domain": "quant", "query": "market microstructure order book liquidity" },
+  { "domain": "quant", "query": "statistical arbitrage mean reversion" },
+  { "domain": "quant", "query": "volatility surface implied smile" },
+  { "domain": "quant", "query": "Sharpe ratio risk adjusted performance measure" },
+
+  { "domain": "quantum", "query": "quantum error correction surface code threshold" },
+  { "domain": "quantum", "query": "qubit coherence times decoherence" },
+  { "domain": "quantum", "query": "quantum advantage NISQ applications" },
+  { "domain": "quantum", "query": "quantum annealing optimization supremacy" },
+  { "domain": "quantum", "query": "topological quantum computing anyons" },
+  { "domain": "quantum", "query": "variational quantum eigensolver algorithm" },
+
+  { "domain": "cloud", "query": "Kubernetes pod eviction disruption budget" },
+  { "domain": "cloud", "query": "serverless cold start latency" },
+  { "domain": "cloud", "query": "FinOps cloud cost optimization" },
+  { "domain": "cloud", "query": "container orchestration autoscaling HPA" },
+  { "domain": "cloud", "query": "object storage consistency replication" },
+  { "domain": "cloud", "query": "infrastructure as code Terraform drift" }
+]

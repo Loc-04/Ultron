@@ -57,6 +57,7 @@ pub fn draw(ctx: &egui::Context, app: &mut UltronApp) {
                     Tab::Console => console(ui, app, &palette),
                     Tab::Research => research(ui, app, &palette),
                     Tab::Analysis => analysis(ui, app, &palette),
+                    Tab::Corpus => corpus(ui, app, &palette),
                     Tab::Settings => settings(ui, app, &palette),
                 }
             });
@@ -206,6 +207,7 @@ fn sidebar(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
             (Tab::Console, "🖥  CORE", "Fast lookup with citations"),
             (Tab::Research, "🔬  DEEP RESEARCH", "Multi-round, multi-source report"),
             (Tab::Analysis, "🧠  NEED ANALYSIS", "Ultron learns what you need"),
+            (Tab::Corpus, "📚 CORPUS", "Reverse search over what you collected"),
             (Tab::Settings, "⚙  SETTINGS", "Appearance, voice and system"),
         ] {
             let selected = app.tab == tab;
@@ -432,6 +434,181 @@ fn console(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
             ui.add_space(4.0);
             ui.label(RichText::new(status).size(10.0).color(palette.warn));
         }
+    });
+}
+
+/// Draw the corpus tab: a reverse search over everything Ultron collected.
+///
+/// This is the read side of the corpus. Every hit carries the query that
+/// originally surfaced it, which is what makes the provenance visible.
+fn corpus(ui: &mut egui::Ui, app: &mut UltronApp, palette: &UltronPalette) {
+    let height = ui.available_height();
+    let panel = panel_frame(ui, palette);
+
+    panel.show(ui, |ui| {
+        ui.set_min_height(height - 22.0);
+
+        // Header row.
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("CORPUS")
+                    .size(13.0)
+                    .color(palette.accent_hot)
+                    .strong(),
+            );
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(format!("{} units", app.corpus_units))
+                    .size(10.0)
+                    .color(palette.text_dim),
+            );
+            if app.corpus_busy {
+                ui.label(
+                    RichText::new("⟳ searching…")
+                        .size(10.0)
+                        .color(palette.cold),
+                );
+            } else if let Some(ms) = app.corpus_elapsed_ms {
+                ui.label(
+                    RichText::new(format!("⏱ {ms} ms"))
+                        .size(10.0)
+                        .color(palette.text_dim),
+                );
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new("↻"))
+                    .on_hover_text("Refresh the corpus statistics")
+                    .clicked()
+                {
+                    app.refresh_corpus_stats();
+                }
+            });
+        });
+        ui.separator();
+
+        // The search field.
+        ui.horizontal(|ui| {
+            let response = ui.add(
+                TextEdit::singleline(&mut app.corpus_input)
+                    .hint_text("Recall what Ultron already knows…  (Enter to search)")
+                    .desired_width(ui.available_width() - 90.0)
+                    .font(egui::TextStyle::Body),
+            );
+            // The single-line editor swallows Enter, so the raw key press is
+            // read *before* the widget is drawn — otherwise the very first
+            // Enter would be lost.
+            let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter_pressed {
+                app.reverse_search();
+            }
+            let _ = response;
+            if ui
+                .add(
+                    egui::Button::new("🔍")
+                        .fill(palette.panel_raised)
+                        .stroke(Stroke::new(1.0, palette.border)),
+                )
+                .on_hover_text("Search the corpus")
+                .clicked()
+            {
+                app.reverse_search();
+            }
+        });
+        ui.separator();
+
+        // The hits.
+        ScrollArea::vertical()
+            .id_salt("corpus_hits")
+            .auto_shrink([false, false])
+            .max_height(height - 150.0)
+            .show(ui, |ui| {
+                if app.corpus_hits.is_empty() {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        if app.corpus_query.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "Every search Ultron runs is stored here, with the query that found it.",
+                                )
+                                .size(11.0)
+                                .color(palette.text_dim),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new(format!(
+                                    "Nothing in the corpus matches \"{}\".",
+                                    app.corpus_query
+                                ))
+                                .size(11.0)
+                                .color(palette.text_dim),
+                            );
+                        }
+                    });
+                    return;
+                }
+
+                for hit in &app.corpus_hits {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        // The kind of the unit.
+                        let kind_color = match hit.kind.as_str() {
+                            "note" => palette.cold,
+                            "memo" => palette.warn,
+                            _ => palette.accent,
+                        };
+                        ui.label(
+                            RichText::new(format!("[{}]", hit.kind))
+                                .size(9.0)
+                                .color(kind_color)
+                                .strong(),
+                        );
+                        ui.label(
+                            RichText::new(crate::search::truncate(&hit.title, 70))
+                                .size(11.0)
+                                .color(palette.text)
+                                .strong(),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{:.3}", hit.score))
+                                    .size(9.0)
+                                    .color(palette.text_dim),
+                            );
+                        });
+                    });
+
+                    if !hit.url.is_empty() {
+                        ui.label(
+                            RichText::new(crate::search::truncate(&hit.url, 90))
+                                .size(9.0)
+                                .color(palette.text_dim),
+                        );
+                    }
+
+                    ui.label(
+                        RichText::new(crate::search::truncate(&hit.snippet, 260))
+                            .size(10.0)
+                            .color(palette.text_dim),
+                    );
+
+                    // The provenance: which query surfaced this chunk.
+                    if let Some(origin) = &hit.origin_query {
+                        ui.label(
+                            RichText::new(format!("↩ found by: \"{}\"", origin))
+                                .size(9.0)
+                                .color(palette.accent),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new("↩ captured directly")
+                                .size(9.0)
+                                .color(palette.text_dim),
+                        );
+                    }
+                    ui.separator();
+                }
+            });
     });
 }
 

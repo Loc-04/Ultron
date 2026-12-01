@@ -1,8 +1,7 @@
 //! The Ultron application state and the glue between every subsystem.
 
 use anyhow::Result;
-use chrono::{DateTime, Local, Utc};
-use serde::{Deserialize, Serialize};
+use chrono::{DateTime, Local, Utc};use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -10,6 +9,9 @@ use std::time::Instant;
 use crate::analysis::{deep_research, NeedProfile, ResearchReport};
 use crate::audio::{self, AudioEvent, AudioState};
 use crate::config::Config;
+use crate::db;
+use crate::ingest;
+use crate::paths;
 use crate::search::{Answer, SearchEngine, SearchLog, SearchOptions, SearchResult};
 use crate::theme::UltronPalette;
 use crate::tts::Speaker;
@@ -23,6 +25,8 @@ pub enum Tab {
     Research,
     /// The need-analysis module.
     Analysis,
+    /// The corpus: a reverse search over everything Ultron collected.
+    Corpus,
     /// Settings.
     Settings,
 }
@@ -59,6 +63,18 @@ pub struct UltronApp {
     pub research_input: String,
     /// The note input of the analysis tab.
     pub note_input: String,
+    /// The reverse-search input of the corpus tab.
+    pub corpus_input: String,
+    /// The hits of the last reverse search.
+    pub corpus_hits: Vec<crate::retrieval::Hit>,
+    /// The query that produced `corpus_hits`.
+    pub corpus_query: String,
+    /// How long the last reverse search took.
+    pub corpus_elapsed_ms: Option<u128>,
+    /// Whether the reverse search is in flight.
+    pub corpus_busy: bool,
+    /// The number of units in the corpus.
+    pub corpus_units: i64,
     /// Whether the input changed since the last frame.
     pub input_changed: bool,
     /// Whether a search is in flight.
@@ -162,6 +178,12 @@ impl UltronApp {
             input: String::new(),
             research_input: String::new(),
             note_input: String::new(),
+            corpus_input: String::new(),
+            corpus_hits: Vec::new(),
+            corpus_query: String::new(),
+            corpus_elapsed_ms: None,
+            corpus_busy: false,
+            corpus_units: 0,
             input_changed: false,
             busy: false,
             listening: false,
@@ -303,9 +325,71 @@ impl UltronApp {
         }
     }
 
+    /// Run a reverse search over the corpus.
+    ///
+    /// This is the *other* direction: instead of asking the web, Ultron asks
+    /// itself what it already knows. The hits carry the query that
+    /// originally surfaced them, which is the provenance the whole
+    /// `unit_query` bridge exists for.
+    pub fn reverse_search(&mut self) {
+        let query = self.corpus_input.trim().to_string();
+        if query.is_empty() {
+            return;
+        }
+        self.corpus_busy = true;
+
+        let started = std::time::Instant::now();
+        let options = crate::retrieval::RetrievalOptions {
+            limit: 30,
+            ..Default::default()
+        };
+
+        let mut hits = Vec::new();
+        if let Ok(conn) = db::open(&paths::database_path()) {
+            // The semantic channel is only available when the embedding
+            // model is installed. Without it the lexical channel still
+            // answers, which is the point of a local-first system.
+            let models_dir = paths::models_dir();
+            let hybrid = if crate::embed::is_installed(&models_dir) {
+                crate::embed::Embedder::load(&models_dir)
+                    .ok()
+                    .and_then(|mut e| e.embed(&query).ok())
+                    .map(|vector| {
+                        crate::retrieval::search_hybrid(
+                            &conn,
+                            &query,
+                            &vector,
+                            crate::embed::DEFAULT_MODEL,
+                            &options,
+                        )
+                    })
+                    .and_then(|r| r.ok())
+            } else {
+                None
+            };
+
+            hits = match hybrid {
+                Some(result) => result,
+                None => crate::retrieval::search_lexical(&conn, &query, &options).unwrap_or_default(),
+            };
+        }
+
+        self.corpus_elapsed_ms = Some(started.elapsed().as_millis());
+        self.corpus_hits = hits;
+        self.corpus_query = query;
+        self.corpus_busy = false;
+    }
+
+    /// Refresh the number of units in the corpus.
+    pub fn refresh_corpus_stats(&mut self) {
+        self.corpus_units = db::open(&paths::database_path())
+            .ok()
+            .and_then(|conn| crate::unit::count(&conn).ok())
+            .unwrap_or(0);
+    }
+
     /// Submit the search box.
-    pub fn submit(&mut self) {
-        let query = self.input.trim().to_string();
+    pub fn submit(&mut self) {        let query = self.input.trim().to_string();
         if query.is_empty() || self.busy {
             return;
         }
@@ -327,8 +411,14 @@ impl UltronApp {
         let engine = self.engine.clone();
         let options = self.engine.options();
 
+        // The query is needed twice: once inside the async block, and once
+        // more when the answer is stored in the corpus. The corpus write
+        // happens *outside* the async runtime because `rusqlite` is a
+        // blocking API and must not occupy a tokio worker thread.
+        let ingest_query = query.clone();
+
         let handle = std::thread::spawn(move || {
-            shared_runtime().block_on(async move {
+            let (answer, report) = shared_runtime().block_on(async move {
                 if deep {
                     match deep_research(&engine, &options, &query).await {
                         Ok(report) => (None, Some(report)),
@@ -341,13 +431,23 @@ impl UltronApp {
                     let answer = engine.search(&query).await.ok();
                     (answer, None)
                 }
-            })
+            });
+
+            // Store the search in the corpus. A failure here must never
+            // lose the answer the user is waiting for, so the error is
+            // swallowed deliberately.
+            if let Some(answer) = answer.as_ref() {
+                if let Ok(conn) = db::open(&paths::database_path()) {
+                    let _ = ingest::ingest_answer(&conn, &ingest_query, answer);
+                }
+            }
+
+            (answer, report)
         });
 
         self.pending_handle = Some(handle);
         self.status_message = Some("Searching… (en)".to_string());
     }
-
     /// Start a deep-research run.
     pub fn start_research(&mut self) {
         let mut question = self.research_input.trim().to_string();

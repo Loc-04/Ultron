@@ -4,8 +4,6 @@
 //! command line interface so Ultron can be driven headlessly (useful for
 //! scripting and for the automated test suite).
 
-use std::time::Instant;
-
 use ultron::analysis::{deep_research, NeedProfile};
 use ultron::config::Config;
 use ultron::search::{SearchEngine, SearchOptions};
@@ -30,6 +28,9 @@ fn usage() {
     ultron --search "<query>"    quick lookup, prints results to the console
     ultron --deep "<query>"      run deep research, print a report
     ultron --recall "<query>"    search the collected corpus
+    ultron --bench               run the local benchmarks
+    ultron --bench --net "<q>"   also measure a live search (reported, not asserted)
+    ultron --seed-corpus <file>  fill the corpus with the queries in a JSON file
     ultron --speak "<text>"      synthesise and play speech
     ultron --stats               print the corpus and activity statistics
     ultron --dump [n]            print the most recent corpus units
@@ -49,7 +50,11 @@ fn usage() {
 }
 
 /// Run a headless search.
-async fn cmd_search(query: &str, deep: bool) -> anyhow::Result<()> {    let config = Config::load();
+///
+/// The result is stored in the corpus, so that the command line and the
+/// graphical interface feed the same database.
+async fn cmd_search(query: &str, deep: bool, database: &std::path::Path) -> anyhow::Result<()> {
+    let config = Config::load();
     let options = SearchOptions {
         max_results: config.search.max_results,
         timeout: std::time::Duration::from_secs(config.search.timeout_secs),
@@ -60,7 +65,6 @@ async fn cmd_search(query: &str, deep: bool) -> anyhow::Result<()> {    let conf
     let engine = SearchEngine::new(options)?;
 
     if deep {
-        let started = Instant::now();
         let report = deep_research(&engine, &engine.options(), query).await?;
         println!("\n╔══════════════════════════════════════════════════════════╗");
         println!("║  DEEP RESEARCH REPORT                                     ║");
@@ -81,7 +85,6 @@ async fn cmd_search(query: &str, deep: bool) -> anyhow::Result<()> {    let conf
         for (i, source) in report.sources.iter().enumerate() {
             println!("[{}] {}\n    {}", i + 1, source.title, source.url);
         }
-        let _ = started;
     } else {
         let answer = engine.search(query).await?;
         println!("\n╔══════════════════════════════════════════════════════════╗");
@@ -96,6 +99,21 @@ async fn cmd_search(query: &str, deep: bool) -> anyhow::Result<()> {    let conf
         );
         if !answer.engines_failed.is_empty() {
             println!("— failed: {}", answer.engines_failed.join(", "));
+        }
+
+        // Store the search in the corpus. A failure here must not hide the
+        // answer, so it is reported but never fatal.
+        match ultron::db::open(database) {
+            Ok(conn) => match ultron::ingest::ingest_answer(&conn, query, &answer) {
+                Ok(stored) => {
+                    println!(
+                        "— stored: {} unit(s) in the corpus ({} duplicate(s))",
+                        stored.report.inserted, stored.report.duplicates
+                    );
+                }
+                Err(e) => eprintln!("Warning: could not store the search: {e}"),
+            },
+            Err(e) => eprintln!("Warning: could not open the database: {e}"),
         }
     }
     Ok(())
@@ -153,6 +171,29 @@ fn cmd_self_test() -> anyhow::Result<()> {
             } else {
                 println!("  ✗ {}", $name);
                 failures.push($name.to_string());
+            }
+        }};
+    }
+
+    // A check about something Ultron does **not** control.
+    //
+    // The network checks below depend on the search engines, and the search
+    // engines throttle, block and change without notice. A check that
+    // fails because Bing decided the client was a bot is not a defect in
+    // Ultron, and a self-test that reports it as one teaches the reader
+    // to ignore the self-test.
+    //
+    // So an external dependency is *reported* rather than *asserted*: the
+    // check is counted and printed, but it does not fail the run.
+    macro_rules! warn {
+        ($name:expr, $cond:expr $(,)?) => {{
+            total += 1;
+            if $cond {
+                passed += 1;
+                println!("  ✓ {}", $name);
+            } else {
+                println!("  ~ {}", $name);
+                println!("      (external dependency — not counted as a failure)");
             }
         }};
     }
@@ -425,29 +466,44 @@ fn cmd_self_test() -> anyhow::Result<()> {
         rounds: 1,
     };
     let engine = SearchEngine::new(options)?;
-    let answer = runtime.block_on(engine.search("What is Rust"))?;
-    check!(
-        "the live search returns results",
-        !answer.citations.is_empty()
-    );
-check!(
-        "the live search produces an answer",
-        answer.text.len() > 40
-    );
-    check!(
-        "the live search reports its engines",
-        !answer.engines_used.is_empty()
-    );
-    let wiki_ok = answer
-        .citations
-        .iter()
-        .any(|c| c.url.contains("wikipedia.org"));
-    check!("the live search reaches Wikipedia", wiki_ok);
-    let bing_ok = answer
-        .citations
-        .iter()
-        .any(|c| c.url.contains("rust-lang.org") || c.source == "bing");
-    check!("the live search reaches Bing", bing_ok);
+
+    // The live checks below depend on the network. They are reported, not
+    // asserted: the engines throttle and block, and Ultron cannot fix
+    // that. What Ultron *can* be held to is that the pipeline itself is
+    // sound, and that is what the L1 and L2 suites check.
+    //
+    // Even the *absence* of a network must not fail the self-test: a
+    // machine on a plane is not a broken Ultron.
+    match runtime.block_on(engine.search("What is Rust")) {
+        Ok(answer) => {
+            warn!(
+                "the live search returns results",
+                !answer.citations.is_empty()
+            );
+            warn!(
+                "the live search produces an answer",
+                answer.text.len() > 40
+            );
+            warn!(
+                "the live search reports its engines",
+                !answer.engines_used.is_empty()
+            );
+            let wiki_ok = answer
+                .citations
+                .iter()
+                .any(|c| c.url.contains("wikipedia.org"));
+            warn!("the live search reaches Wikipedia", wiki_ok);
+            let bing_ok = answer
+                .citations
+                .iter()
+                .any(|c| c.url.contains("rust-lang.org") || c.source == "bing");
+            warn!("the live search reaches Bing", bing_ok);
+        }
+        Err(e) => {
+            println!("  ~ the live search could not reach the network: {e}");
+            println!("      (external dependency — not counted as a failure)");
+        }
+    }
 
     // --- Summary -----------------------------------------------------------
     println!("\n═══════════════════════════════════════");
@@ -524,9 +580,124 @@ fn cmd_stats(database: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Seed the corpus with a list of queries.
+///
+/// Every query is run through the forward search engine and everything it
+/// finds is stored in the corpus, with the provenance that links a result
+/// back to the query that surfaced it.
+fn cmd_seed_corpus(database: &std::path::Path, path: &std::path::Path) -> anyhow::Result<()> {
+    let queries = ultron::seed::load_queries(path)?;
+    if queries.is_empty() {
+        eprintln!("Error: the seed list {} is empty", path.display());
+        std::process::exit(2);
+    }
+
+    println!(
+        "\n=== SEEDING THE CORPUS ===\n{} query/queries from {}\n",
+        queries.len(),
+        path.display()
+    );
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("could not start the async runtime");
+
+    // The queries are run one at a time with a pause between them: the
+    // search engines are scraped, not called through an API, and firing
+    // thirty requests at once looks like an attack.
+    let pause = std::time::Duration::from_secs(2);
+    let report = runtime.block_on(ultron::seed::seed(database, &queries, pause))?;
+
+    println!("\n{:<4} {:<11} {:>7} {:>9} {:>10}  {:<44} {}",
+        "#", "domain", "pages", "inserted", "duplicate", "engines", "query");
+    println!("{}", "-".repeat(120));
+    for (i, outcome) in report.outcomes.iter().enumerate() {
+        // The engines are the diagnosis. When a query comes back empty,
+        // the first question is always "which backend answered?" — and
+        // a row that only shows a zero tells the reader nothing.
+        let engines = if outcome.engines_used.is_empty() {
+            format!("— ({})", outcome.engines_failed.join(", "))
+        } else if outcome.engines_failed.is_empty() {
+            outcome.engines_used.join(", ")
+        } else {
+            format!(
+                "{} !{}",
+                outcome.engines_used.join(","),
+                outcome.engines_failed.join(",")
+            )
+        };
+        println!(
+            "{:<4} {:<11} {:>7} {:>9} {:>10}  {:<44} {}",
+            i + 1,
+            outcome.domain,
+            outcome.pages,
+            outcome.inserted,
+            outcome.duplicates,
+            ultron::search::truncate(&engines, 44),
+            ultron::search::truncate(&outcome.query, 40)
+        );
+    }
+
+    println!("\n{}", "-".repeat(78));
+    println!("queries      {}", report.outcomes.len());
+    println!("inserted     {}", report.inserted());
+    println!("duplicates   {}", report.duplicates());
+    println!("empty        {}", report.empty());
+    println!(
+        "domains      {} ({})",
+        report.covered_domains().len(),
+        report.covered_domains().join(", ")
+    );
+    println!();
+    Ok(())
+}
+
+/// Run the benchmarks and print the measurements.
+///
+/// `--bench` measures the local machinery only. `--bench --net <query>` also
+/// measures a live forward search, but those numbers are *reported*, never
+/// asserted: the network is not under the project's control.
+fn cmd_bench(net_query: Option<&str>) -> anyhow::Result<()> {
+    println!("\n=== ULTRON BENCHMARK ===\n");
+
+    println!("[local]");
+    let local = ultron::bench::run_local()?;
+    print!("{}", local.render());
+
+    if let Some(query) = net_query {
+        println!("\n[network — live]");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("could not start the async runtime");
+        match runtime.block_on(ultron::bench::run_network(query)) {
+            Ok(net) => print!("{}", net.render()),
+            Err(e) => eprintln!("  the live benchmark failed: {e}"),
+        }
+    } else {
+        println!("\n  (pass --net \"<query>\" to also measure a live search)");
+    }
+
+    let local_ok = local.is_ok();
+    if !local_ok {
+        println!("\n  the local benchmark did not meet its thresholds:");
+        for failure in local.failures() {
+            println!("    {}: {:.3} {} (limit {})", failure.name, failure.value, failure.unit, failure.threshold.unwrap_or(0.0));
+        }
+    }
+
+    println!(
+        "\n  local thresholds: {}\n",
+        if local_ok { "all met" } else { "NOT met" }
+    );
+    Ok(())
+}
+
 /// Print the most recent corpus units.
-fn cmd_dump(database: &std::path::Path, limit: usize) -> anyhow::Result<()> {
-    let conn = ultron::db::open(database)?;
+fn cmd_dump(database: &std::path::Path, limit: usize) -> anyhow::Result<()> {    let conn = ultron::db::open(database)?;
     let units = ultron::retrieval::all_units(&conn, limit)?;
 
     println!("\n=== ULTRON CORPUS ===\n");
@@ -634,6 +805,33 @@ fn main() {
                 usage();
                 return;
             }
+            "--bench" => {
+                // `--net "<query>"` adds a live measurement. It is optional
+                // because the network benchmark is informational only.
+                let net = positional
+                    .iter()
+                    .position(|a| a == "--net")
+                    .and_then(|idx| positional.get(idx + 1))
+                    .cloned();
+                if let Err(e) = cmd_bench(net.as_deref()) {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
+            "--seed-corpus" => {
+                let path = positional.get(1).cloned().unwrap_or_default();
+                if path.is_empty() {
+                    eprintln!("Error: --seed-corpus needs the path of a query list");
+                    std::process::exit(2);
+                }
+                let path = std::path::PathBuf::from(path);
+                if let Err(e) = cmd_seed_corpus(&database, &path) {
+                    eprintln!("Error: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             "--stats" => {
                 if let Err(e) = cmd_stats(&database) {
                     eprintln!("Error: {e}");
@@ -675,7 +873,7 @@ fn main() {
                     .enable_all()
                     .build()
                     .expect("could not start the async runtime");
-                if let Err(e) = runtime.block_on(cmd_search(&query, false)) {
+                if let Err(e) = runtime.block_on(cmd_search(&query, false, &database)) {
                     eprintln!("Error: {e}");
                     std::process::exit(1);
                 }
@@ -692,7 +890,7 @@ fn main() {
                     .enable_all()
                     .build()
                     .expect("could not start the async runtime");
-                if let Err(e) = runtime.block_on(cmd_search(&query, true)) {
+                if let Err(e) = runtime.block_on(cmd_search(&query, true, &database)) {
                     eprintln!("Error: {e}");
                     std::process::exit(1);
                 }
