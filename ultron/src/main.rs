@@ -518,7 +518,13 @@ fn cmd_self_test() -> anyhow::Result<()> {
     }
     println!("═══════════════════════════════════════\n");
 
-    if passed == total {
+    // The exit status reflects the **failures**, not the pass count.
+    //
+    // A check about an external dependency is counted in the total but
+    // never fails, so `passed == total` is not the right test: a machine
+    // whose network is blocked would exit non-zero with zero failures,
+    // which reads as a broken build when nothing is broken.
+    if failures.is_empty() {
         Ok(())
     } else {
         anyhow::bail!("{} checks failed", failures.len())
