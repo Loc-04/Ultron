@@ -16,6 +16,7 @@
 pub mod analysis;
 pub mod app;
 pub mod audio;
+pub mod bench;
 pub mod config;
 pub mod db;
 pub mod embed;
@@ -27,10 +28,12 @@ pub mod retrieval;
 pub mod runtime;
 pub mod schema;
 pub mod search;
+pub mod seed;
 pub mod theme;
 pub mod tts;
 pub mod ui;
 pub mod unit;
+pub mod wiki;
 
 pub use app::UltronApp;
 

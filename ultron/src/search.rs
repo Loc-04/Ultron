@@ -47,7 +47,7 @@ impl SearchResult {
 }
 
 /// A fetched web page, reduced to plain text.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PageContent {
     pub url: String,
     pub title: String,
@@ -69,6 +69,18 @@ pub struct Answer {
     pub engines_used: Vec<String>,
     /// Engines that failed.
     pub engines_failed: Vec<String>,
+    /// The pages that were fetched and read in full.
+    ///
+    /// The citations only carry a snippet, so the body of a page would
+    /// otherwise be thrown away. These pages are what the ingestion path
+    /// chunks and stores in the corpus: a citation is a *pointer* to a page,
+    /// while a corpus unit is the page's *content*.
+    ///
+    /// They are deliberately kept out of the serialised form in most cases —
+    /// they can be large, and the answer text is what a caller usually
+    /// wants.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<PageContent>,
 }
 
 /// Options controlling a search.
@@ -97,6 +109,13 @@ impl Default for SearchOptions {
         }
     }
 }
+
+/// How much of a Wikipedia article is kept as corpus material.
+///
+/// The whole article is corpus material — that is the point of fetching it
+/// — but the cap stops one enormous article (the United States, say) from
+/// dominating the corpus.
+const MAX_WIKI_ARTICLE_CHARS: usize = 24_000;
 
 /// The search engine facade.
 #[derive(Clone)]
@@ -135,11 +154,27 @@ impl SearchEngine {
         let mut all_results: Vec<SearchResult> = Vec::new();
         let mut sub_queries = vec![query.to_string()];
 
-        let (bing_res, wiki_res, ddg_res, mojeek_res) = tokio::join!(
+        // Wikipedia is queried **on its own**, not inside the concurrent
+        // group.
+        //
+        // The Wikimedia API is the one backend that is meant to be called
+        // programmatically, and it rate-limits bursts: five requests to the
+        // same host at the same instant can make the API answer with an
+        // error while a single request would have succeeded. Sending the
+        // Wikipedia calls separately — the search list first, then the
+        // extracts — keeps the engine reliable.
+        //
+        // One lookup produces both things Wikipedia is used for: the
+        // *ranking* entries (a title and a snippet) and the *corpus
+        // material* (the full article text). Fetching them separately would
+        // mean four requests per query instead of two.
+        let wiki_res = crate::wiki::search_and_extract(&self.client, query, 3, "en").await;
+
+        let (bing_res, ddg_res, mojeek_res, ddg_html_res) = tokio::join!(
             self.bing(query),
-            self.wikipedia(query),
             self.duckduckgo_instant(query),
             self.mojeek(query),
+            self.duckduckgo_html(query),
         );
 
         match bing_res {
@@ -150,13 +185,35 @@ impl SearchEngine {
             Err(e) => engines_failed.push(format!("bing: {e}")),
         }
 
-        // Wikipedia is extremely fast and gives an authoritative lead.
+        // Wikipedia is extremely fast and gives an authoritative lead — and
+        // its full articles are the best corpus material Ultron can get.
+        let mut wiki_pages: Vec<PageContent> = Vec::new();
         match wiki_res {
-            Ok(w) => {
-                engines_used.push("wikipedia".into());
-                all_results.extend(w);
+            Ok(articles) => {
+                if !articles.is_empty() {
+                    engines_used.push("wikipedia".into());
+                }
+                for article in articles {
+                    let score = title_match_score(&article.title, query);
+                    all_results.push(SearchResult {
+                        title: article.title.clone(),
+                        url: format!("https://en.wikipedia.org/wiki/{}", net::encode(&article.title)),
+                        snippet: net::squash_ws(&article.text).chars().take(420).collect(),
+                        source: "wikipedia".into(),
+                        score: 0.6 + 0.3 * score,
+                    });
+
+                    // The full article becomes corpus material, capped so a
+                    // single very long article cannot dominate the corpus.
+                    let text: String = article.text.chars().take(MAX_WIKI_ARTICLE_CHARS).collect();
+                    wiki_pages.push(PageContent {
+                        url: format!("https://en.wikipedia.org/wiki/{}", net::encode(&article.title)),
+                        title: article.title,
+                        text,
+                    });
+                }
             }
-            Err(_) => engines_failed.push("wikipedia".into()),
+            Err(e) => engines_failed.push(format!("wikipedia: {e}")),
         }
 
         // DuckDuckGo instant answers (fact boxes).
@@ -168,6 +225,21 @@ impl SearchEngine {
             Err(e) => engines_failed.push(format!("duckduckgo: {e}")),
         }
 
+        // The full DuckDuckGo result list.
+        //
+        // This is the engine that keeps working when the others do not: a
+        // scraped engine that rate-limits the client answers with an
+        // unrelated page, and those pages would otherwise be fetched *and*
+        // stored in the corpus under the wrong query.
+        match ddg_html_res {
+            Ok(mut r) if !r.is_empty() => {
+                engines_used.push("duckduckgo-html".into());
+                all_results.append(&mut r);
+            }
+            Ok(_) => {}
+            Err(e) => engines_failed.push(format!("duckduckgo-html: {e}")),
+        }
+
         // Mojeek is an opportunistic secondary index: use it only when Bing
         // returned too little (same policy as `run_query`).
         if all_results.len() < self.options.max_results {
@@ -175,6 +247,9 @@ impl SearchEngine {
                 all_results.append(&mut r);
             }
         }
+
+        // The Wikipedia articles were fetched above, together with their
+        // ranking entries — one lookup, two uses.
 
         // --- Deep research: fan out into derived queries ---------------------
         if self.options.deep {
@@ -229,44 +304,47 @@ impl SearchEngine {
         let ranked = rank_results(&all_results, query, self.options.max_results);
 
         // --- Fetch the most promising pages for richer context --------------
-        // The up-to-4 top pages are downloaded concurrently with
-        // `tokio::join!` so one slow site can no longer serialise the round.
-        let urls: Vec<String> = ranked.iter().take(4).map(|r| r.url.clone()).collect();
-        let u0 = urls.first().cloned();
-        let u1 = urls.get(1).cloned();
-        let u2 = urls.get(2).cloned();
-        let u3 = urls.get(3).cloned();
-        let (p0, p1, p2, p3) = tokio::join!(
-            async {
-                match u0 {
-                    Some(u) => self.fetch_page(&u).await,
-                    None => Err(anyhow::anyhow!("no_page")),
-                }
-            },
-            async {
-                match u1 {
-                    Some(u) => self.fetch_page(&u).await,
-                    None => Err(anyhow::anyhow!("no_page")),
-                }
-            },
-            async {
-                match u2 {
-                    Some(u) => self.fetch_page(&u).await,
-                    None => Err(anyhow::anyhow!("no_page")),
-                }
-            },
-            async {
-                match u3 {
-                    Some(u) => self.fetch_page(&u).await,
-                    None => Err(anyhow::anyhow!("no_page")),
-                }
-            },
-        );
-        // Only successfully fetched pages, in their original ranking order.
-        let pages: Vec<PageContent> = [p0, p1, p2, p3]
-            .into_iter()
-            .filter_map(|p| p.ok())
+        // The top pages are downloaded concurrently, so one slow site can
+        // never serialise the round.
+        //
+        // How many pages to fetch is a trade-off: every page becomes
+        // corpus material, so more pages mean a richer corpus, but they
+        // also mean more load on the servers that are being scraped. Six
+        // is enough to give the corpus a real breadth without hammering
+        // anybody.
+        const PAGES_TO_FETCH: usize = 6;
+
+        let urls: Vec<String> = ranked
+            .iter()
+            .take(PAGES_TO_FETCH)
+            .map(|r| r.url.clone())
             .collect();
+
+        // The pages are fetched concurrently, but they are collected in
+        // the *ranking* order afterwards — the order is what the corpus
+        // and the read model rely on.
+        let mut fetches = Vec::with_capacity(urls.len());
+        for url in urls {
+            let engine = self.clone();
+            fetches.push(tokio::spawn(async move {
+                match engine.fetch_page(&url).await {
+                    Ok(page) => Some(page),
+                    Err(_) => None,
+                }
+            }));
+        }
+
+        let mut pages: Vec<PageContent> = Vec::with_capacity(PAGES_TO_FETCH);
+        for fetch in fetches {
+            if let Ok(Some(page)) = fetch.await {
+                pages.push(page);
+            }
+        }
+
+        // The Wikipedia articles come first: they are the most reliable
+        // material, and a corpus entry is worth more than a search
+        // snippet.
+        pages.splice(0..0, wiki_pages);
 
         let text = synthesize(query, &ranked, &pages);
 
@@ -277,6 +355,7 @@ impl SearchEngine {
             elapsed_ms: started.elapsed().as_millis(),
             engines_used,
             engines_failed,
+            pages,
         })
     }
 
@@ -328,93 +407,23 @@ impl SearchEngine {
         Ok(parse_mojeek(&html, self.options.max_results))
     }
 
-    /// Query the English Wikipedia action API.
-    async fn wikipedia(&self, query: &str) -> Result<Vec<SearchResult>> {
-        let lang = "en";
-        // Use the plain search list (cheap) first so we can pick the article
-        // whose title actually matches the query, then fetch its extract.
-        let list_url = format!(
-            "https://{lang}.wikipedia.org/w/api.php?action=query&format=json&list=search\
-             &srsearch={}&srlimit={}",
-            net::encode(query),
-            self.options.max_results.clamp(1, 10) * 2
-        );
-        let resp = self
-            .client
-            .get(&list_url)
-            .header(reqwest::header::USER_AGENT, USER_AGENT)
-            .send()
-            .await?
-            .error_for_status()?;
-        let json: serde_json::Value = resp.json().await?;
-
-        // Rank the article titles by how well they match the query.
-        let mut candidates: Vec<(f32, String)> = Vec::new();
-        if let Some(items) = json
-            .get("query")
-            .and_then(|q| q.get("search"))
-            .and_then(|s| s.as_array())
-        {
-            for item in items {
-                let title = item.get("title").and_then(|t| t.as_str()).unwrap_or_default();
-                if title.is_empty() {
-                    continue;
-                }
-                let score = title_match_score(title, query);
-                if score > 0.0 {
-                    candidates.push((score, title.to_string()));
-                }
-            }
-        }
-        candidates.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-        candidates.truncate(self.options.max_results.min(3).max(1));
-
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Fetch the extracts of the best-matching articles.
-        let titles = candidates
-            .iter()
-            .map(|(_, t)| t.as_str())
-            .collect::<Vec<_>>()
-            .join("|");
-        let url = format!(
-            "https://{lang}.wikipedia.org/w/api.php?action=query&format=json&prop=extracts\
-             &exintro&explaintext&redirects=1&titles={}&exsentences=3",
-            net::encode(&titles)
-        );
+    /// Query DuckDuckGo's HTML result page.
+    ///
+    /// This is the full result list, as opposed to the instant-answer API.
+    /// It matters because a scraped engine sometimes rate-limits a client:
+    /// when Bing answers with an unrelated page, this engine still returns
+    /// the real results.
+    async fn duckduckgo_html(&self, query: &str) -> Result<Vec<SearchResult>> {
+        let url = format!("https://html.duckduckgo.com/html/?q={}", net::encode(query));
         let resp = self
             .client
             .get(&url)
-            .header(reqwest::header::USER_AGENT, USER_AGENT)
+            .header(reqwest::header::ACCEPT_LANGUAGE, "en-US,en;q=0.9")
             .send()
             .await?
             .error_for_status()?;
-        let json: serde_json::Value = resp.json().await?;
-        let pages = json.get("query").and_then(|q| q.get("pages")).and_then(|p| p.as_object());
-        let mut out = Vec::new();
-        if let Some(pages) = pages {
-            for page in pages.values() {
-                let title = page.get("title").and_then(|t| t.as_str()).unwrap_or_default();
-                let extract = page
-                    .get("extract")
-                    .and_then(|e| e.as_str())
-                    .unwrap_or_default();
-                if title.is_empty() || extract.is_empty() {
-                    continue;
-                }
-                let score = title_match_score(title, query);
-                out.push(SearchResult {
-                    title: title.to_string(),
-                    url: format!("https://{lang}.wikipedia.org/wiki/{}", net::encode(title)),
-                    snippet: net::squash_ws(extract).chars().take(420).collect(),
-                    source: "wikipedia".into(),
-                    score: 0.6 + 0.3 * score,
-                });
-            }
-        }
-        Ok(out)
+        let html = resp.text().await?;
+        Ok(parse_duckduckgo_html(&html, self.options.max_results))
     }
 
     /// DuckDuckGo instant answer API (abstract / related topics).
@@ -649,6 +658,84 @@ pub fn parse_bing(html: &str, max: usize) -> Vec<SearchResult> {
     out
 }
 
+/// Parse DuckDuckGo's HTML result page.
+///
+/// # Why this engine exists
+///
+/// The instant-answer API is only a *fact box*: it answers "what is a
+/// qubit" but knows nothing about "qubit coherence times". The HTML
+/// endpoint is a full result list, and it is also the engine that keeps
+/// working when the others rate-limit the client.
+///
+/// DuckDuckGo's HTML is deliberately simple: a list of `result__a` anchors
+/// for the titles and `result__snippet` blocks for the excerpts.
+pub fn parse_duckduckgo_html(html: &str, max: usize) -> Vec<SearchResult> {
+    let mut out = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(rel) = html[cursor..].find("class=\"result__a\"") {
+        let start = cursor + rel;
+        let href_start = html[start..]
+            .find("href=\"")
+            .map(|p| start + p + "href=\"".len());
+        let Some(href_start) = href_start else { break };
+        let href_end = html[href_start..].find('"').map(|e| href_start + e);
+        let Some(href_end) = href_end else { break };
+
+        let mut href = html[href_start..href_end].to_string();
+        // DuckDuckGo wraps the target in a redirect; the real URL is in the
+        // `uddg` parameter, percent-encoded.
+        if let Some(pos) = href.find("uddg=") {
+            let raw = &href[pos + 5..];
+            let end = raw.find('&').unwrap_or(raw.len());
+            let decoded = urlencoding::decode(&raw[..end]).unwrap_or_default().to_string();
+            if !decoded.is_empty() {
+                href = decoded;
+            }
+        }
+
+        let after = &html[href_end..];
+        let title = after
+            .find('>')
+            .and_then(|gt| {
+                let b = &after[gt + 1..];
+                b.find("</a>").map(|e| &b[..e])
+            })
+            .map(net::clean_text)
+            .unwrap_or_default();
+
+        // The snippet belongs to the *same* result, so it is searched for
+        // after the title and before the next result.
+        let snippet = html[href_end..]
+            .find("class=\"result__snippet\"")
+            .and_then(|p| {
+                let base = href_end + p;
+                let s = base + "class=\"result__snippet\"".len();
+                let gt = html[s..].find('>').map(|g| s + g + 1)?;
+                html[gt..].find("</a>").map(|e| &html[gt..gt + e])
+            })
+            .map(net::clean_text)
+            .unwrap_or_default();
+
+        cursor = href_end;
+
+        if title.is_empty() || href.is_empty() {
+            continue;
+        }
+        out.push(SearchResult {
+            title,
+            url: href,
+            snippet,
+            source: "duckduckgo".into(),
+            score: 0.65,
+        });
+        if out.len() >= max {
+            break;
+        }
+    }
+    out
+}
+
 /// Parse Mojeek's SERP into structured results.
 pub fn parse_mojeek(html: &str, max: usize) -> Vec<SearchResult> {
     let mut out = Vec::new();
@@ -734,12 +821,27 @@ const STOP_WORDS: [&str; 24] = [
 ];
 
 /// Score and deduplicate results against the query.
+///
+/// # Why a result that does not match at all is dropped
+///
+/// The scorer used to clamp every result to a minimum of `0.5`, which
+/// meant a result that shared **no** term with the question was still
+/// presented as a mediocre match. On a scraped engine that is fatal: the
+/// page that ends up fetched — and therefore stored in the corpus — is the
+/// top-ranked one, so an off-topic page would be collected *and* attributed
+/// to the query that did not produce it.
+///
+/// The corpus is only as good as the pages that go into it, so a result
+/// that matches no meaningful term of the query is dropped here rather
+/// than ranked low and fetched.
 pub fn rank_results(results: &[SearchResult], query: &str, max: usize) -> Vec<SearchResult> {
     let stemmer = rust_stemmers::Stemmer::create(rust_stemmers::Algorithm::English);
     let query_terms: Vec<String> = query
         .split_whitespace()
         .map(|w| stemmer.stem(&w.to_lowercase()).to_string())
-        .filter(|w| w.len() > 1)
+        // A one- or two-letter stem is noise — it matches half the corpus
+        // and tells the relevance gate nothing.
+        .filter(|w| w.chars().count() >= 3)
         .collect();
 
     let mut seen = HashMap::new();
@@ -765,25 +867,69 @@ pub fn rank_results(results: &[SearchResult], query: &str, max: usize) -> Vec<Se
         let title_lower = result.title.to_lowercase();
 
         let mut hits = 0.0;
+        // How many of the query's *significant* words this result
+        // mentions. The count — not the weighted score — decides whether
+        // the result is relevant at all.
+        let mut matched_terms = 0usize;
         for term in &query_terms {
+            let mut matched = false;
             if title_terms.iter().any(|t| t == term) {
                 hits += 2.0;
+                matched = true;
             }
             if title_lower.contains(&term.to_string().trim_end_matches('s')) {
                 hits += 0.5;
+                matched = true;
             }
             if snippet_lower.contains(&term.to_string().trim_end_matches('s')) {
                 hits += 1.0;
+                matched = true;
+            }
+            if matched {
+                matched_terms += 1;
             }
         }
+
+        // # The relevance gate
+        //
+        // A result has to mention **more than one** of the query's
+        // significant words — unless the query itself is short.
+        //
+        // The reason is the corpus. The ranked list decides which pages are
+        // fetched, and every fetched page is stored in the corpus under
+        // the query that produced it. A single shared word is not enough
+        // to justify that: a page about "Kubernetes performance benchmarks"
+        // would be filed under a query about "pod eviction disruption
+        // budgets", and the corpus would fill up with pages that merely
+        // share a word with the question.
+        //
+        // A query of one or two significant words is the exception. Asking
+        // about "kubernetes" on its own *should* return the pages whose
+        // title says "kubernetes", even when nothing else matches — the
+        // word is the whole question.
+        let required_matches = if query_terms.len() <= 2 { 1 } else { 2 };
+        if matched_terms < required_matches {
+            continue;
+        }
+
         let coverage = if query_terms.is_empty() {
             0.0
         } else {
             hits / (query_terms.len() as f32 * 3.0)
         };
-        // Length prior: substantive snippets are more useful.
-        let length_bonus = (result.snippet.chars().count() as f32 / 300.0).min(1.0) * 0.2;
-        result.score = (coverage + length_bonus).clamp(0.0, 1.0) * result.score.max(0.5);
+        // The length prior is a **multiplier**, not an addition.
+        //
+        // It used to be added to the coverage: a long snippet contributed
+        // 0.2 on its own, which is more than a genuine one-term match
+        // scores. A popular but unrelated page would therefore outrank a
+        // short page that actually answers the question — and the ranked
+        // list decides which pages are fetched *and* stored in the corpus.
+        //
+        // As a multiplier it can only refine a result that already
+        // matched, never rescue one that did not.
+        let length_prior = (result.snippet.chars().count() as f32 / 300.0).min(1.0);
+        let quality = 0.75 + 0.25 * length_prior;
+        result.score = (coverage * quality).clamp(0.0, 1.0) * result.score.max(0.5);
         scored.push(result);
     }
 
@@ -1073,5 +1219,169 @@ impl SearchLog {
     /// Whether the log is empty.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(title: &str, url: &str, snippet: &str) -> SearchResult {
+        SearchResult {
+            title: title.into(),
+            url: url.into(),
+            snippet: snippet.into(),
+            source: "test".into(),
+            score: 0.7,
+        }
+    }
+
+    #[test]
+    fn a_result_that_matches_nothing_is_dropped() {
+        // The ranked list decides which pages are fetched *and* stored in
+        // the corpus. A result that shares no term with the question is
+        // not a result, and must not be presented as a mediocre match.
+        let results = vec![
+            result("Quantum decoherence", "https://x.test/q", "Quantum coherence is lost."),
+            result(
+                "YouTube Partner Manager overview",
+                "https://x.test/yt",
+                "Everything about creator programmes.",
+            ),
+        ];
+        let ranked = rank_results(&results, "quantum decoherence", 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].title, "Quantum decoherence");
+    }
+
+    #[test]
+    fn a_result_that_shares_only_one_common_word_is_dropped() {
+        // A single shared word is not enough to justify fetching a page
+        // *and* filing it in the corpus under this query. Without the
+        // gate, a page about "Kubernetes performance benchmarks" was
+        // stored under a query about "pod eviction disruption budgets".
+        let results = vec![
+            result(
+                "Kubernetes performance benchmarks",
+                "https://x.test/bench",
+                "Benchmarking kubernetes cluster throughput and latency.",
+            ),
+            result(
+                "Pod eviction and disruption budgets",
+                "https://x.test/pods",
+                "How kubernetes eviction respects a pod disruption budget.",
+            ),
+        ];
+        let ranked = rank_results(&results, "kubernetes pod eviction disruption budget", 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].title, "Pod eviction and disruption budgets");
+    }
+
+    #[test]
+    fn a_result_whose_title_holds_a_long_significant_word_is_kept() {
+        // A query about a single distinctive topic — "kubernetes" — is
+        // answered by pages whose title contains that word, even though
+        // nothing else matches.
+        let results = vec![result(
+            "Kubernetes Documentation",
+            "https://x.test/k8s",
+            "The official documentation.",
+        )];
+        let ranked = rank_results(&results, "kubernetes", 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].title, "Kubernetes Documentation");
+    }
+
+    #[test]
+    fn a_long_but_irrelevant_page_does_not_outrank_a_short_relevant_one() {
+        // The length prior used to be *added* to the coverage, which let a
+        // popular page that shared no term with the query win.
+        let results = vec![
+            result(
+                "Unrelated but very long title",
+                "https://x.test/long",
+                &"filler ".repeat(120),
+            ),
+            result(
+                "Quantum gate fidelity",
+                "https://x.test/short",
+                "Gate fidelity measures how close a quantum gate is to its ideal.",
+            ),
+        ];
+        let ranked = rank_results(&results, "quantum gate fidelity", 10);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].title, "Quantum gate fidelity");
+    }
+
+    #[test]
+    fn a_result_matching_more_terms_ranks_higher() {
+        let results = vec![
+            result("Drift", "https://x.test/a", "A mention of terraform."),
+            result(
+                "Infrastructure as code drift",
+                "https://x.test/b",
+                "Terraform drift detection in infrastructure as code pipelines.",
+            ),
+        ];
+        let ranked = rank_results(&results, "infrastructure as code terraform drift", 10);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].title, "Infrastructure as code drift");
+    }
+
+    #[test]
+    fn duplicate_urls_are_removed() {
+        let results = vec![
+            result("A", "https://x.test/same", "quantum"),
+            result("B", "https://x.test/same", "quantum"),
+        ];
+        let ranked = rank_results(&results, "quantum", 10);
+        assert_eq!(ranked.len(), 1);
+    }
+
+    #[test]
+    fn the_duckduckgo_html_parser_reads_titles_urls_and_snippets() {
+        let html = r#"
+        <div class="result results_links">
+          <h2 class="result__title">
+            <a rel="nofollow" class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fen.wikipedia.org%2Fwiki%2FQuantum_decoherence&amp;rut=abc">
+              <b>Quantum decoherence</b> - Wikipedia
+            </a>
+          </h2>
+          <a class="result__snippet" href="https://x.test">Quantum decoherence is the loss of quantum coherence.</a>
+        </div>
+        "#;
+
+        let results = parse_duckduckgo_html(html, 10);
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].title.contains("Quantum decoherence"),
+            "the title was: {}",
+            results[0].title
+        );
+        assert_eq!(results[0].url, "https://en.wikipedia.org/wiki/Quantum_decoherence");
+        assert!(
+            results[0].snippet.contains("loss of quantum coherence"),
+            "the snippet was: {}",
+            results[0].snippet
+        );
+    }
+
+    #[test]
+    fn the_duckduckgo_html_parser_survives_an_empty_page() {
+        assert!(parse_duckduckgo_html("", 10).is_empty());
+        assert!(parse_duckduckgo_html("<html><body>nothing</body></html>", 10).is_empty());
+    }
+
+    #[test]
+    fn the_duckduckgo_html_parser_respects_the_limit() {
+        let mut html = String::new();
+        for i in 0..20 {
+            html.push_str(&format!(
+                r#"<a class="result__a" href="https://x.test/{i}">Result {i}</a>
+                   <a class="result__snippet" href="https://x.test/{i}">Snippet {i}</a>"#
+            ));
+        }
+        let results = parse_duckduckgo_html(&html, 5);
+        assert_eq!(results.len(), 5);
     }
 }
