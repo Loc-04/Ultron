@@ -925,7 +925,19 @@ fn main() {
         }
     }
 
-    // --- Graphical interface ----------------------------------------------
+    #[cfg(not(feature = "desktop"))]
+    {
+        usage();
+        return;
+    }
+
+    #[cfg(feature = "desktop")]
+    launch_desktop();
+}
+
+#[cfg(feature = "desktop")]
+fn launch_desktop() {
+    // --- Optional legacy graphical interface -------------------------------
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 820.0])

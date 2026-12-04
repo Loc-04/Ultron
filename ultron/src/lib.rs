@@ -14,6 +14,7 @@
 //! generative model anywhere in the stack.
 
 pub mod analysis;
+#[cfg(feature = "desktop")]
 pub mod app;
 pub mod audio;
 pub mod bench;
@@ -29,12 +30,18 @@ pub mod runtime;
 pub mod schema;
 pub mod search;
 pub mod seed;
+#[cfg(feature = "desktop")]
 pub mod theme;
 pub mod tts;
+#[cfg(feature = "desktop")]
 pub mod ui;
+pub mod pipeline;
+pub mod server;
+pub mod voice;
 pub mod unit;
 pub mod wiki;
 
+#[cfg(feature = "desktop")]
 pub use app::UltronApp;
 
 /// Semantic version of the application.

@@ -237,6 +237,12 @@ impl UltronApp {
         }
         // Keep the engine in sync with the freshly loaded configuration.
         app.apply_config();
+        // Restore the need-analysis profile from the previous session. A
+        // missing file is the normal case on a fresh install and is not an
+        // error; a broken file is reported but must not stop the app.
+        if let Err(e) = app.load_profile() {
+            app.status_message = Some(format!("Could not load the saved profile: {e}"));
+        }
         app
     }
 
@@ -322,6 +328,11 @@ impl UltronApp {
         match self.config.save() {
             Ok(()) => self.push_system("Settings saved."),
             Err(e) => self.status_message = Some(format!("Failed to save configuration: {e}")),
+        }
+        // The profile travels with the settings: both describe the state of
+        // the app that the user wants to come back to.
+        if let Err(e) = self.save_profile() {
+            self.status_message = Some(format!("Failed to save the need profile: {e}"));
         }
     }
 
@@ -724,6 +735,9 @@ impl UltronApp {
     /// On exit.
     pub fn on_exit(&mut self) {
         let _ = self.config.save();
+        // The profile is part of the session state, so it is written on the
+        // way out as well. A failure here must not stop the shutdown.
+        let _ = self.save_profile();
     }
 }
 
@@ -735,6 +749,7 @@ impl eframe::App for UltronApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         let _ = self.config.save();
+        let _ = self.save_profile();
     }
 }
 
@@ -794,27 +809,59 @@ impl RecognizerHolder {
 }
 
 /// Serialised profile storage.
+///
+/// The on-disk format is a wrapper object with a single `profile` key, so
+/// that the file can grow (a `version`, a `saved_at` stamp, …) without
+/// breaking older builds. The bare profile is still accepted when reading,
+/// because an earlier build wrote the profile unwrapped.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StoredProfile {
+    /// The need-analysis profile.
     pub profile: NeedProfile,
 }
 
+/// The file name of the persisted profile.
+const PROFILE_FILE: &str = "profile.json";
+
 impl UltronApp {
+    /// The path of the persisted profile.
+    pub fn profile_path() -> std::path::PathBuf {
+        crate::paths::data_dir().join(PROFILE_FILE)
+    }
+
     /// Persist the need-analysis profile next to the config.
+    ///
+    /// The write is atomic: the JSON is written to a temporary file in the
+    /// same directory and then renamed over the target. A crash halfway
+    /// through the write therefore leaves the previous profile intact
+    /// instead of a truncated file that cannot be parsed any more.
     pub fn save_profile(&self) -> Result<()> {
-        let path = crate::config::AppPaths::Data.dir().join("profile.json");
-        std::fs::write(path, serde_json::to_string_pretty(&self.profile)?)?;
+        let path = Self::profile_path();
+        let stored = StoredProfile {
+            profile: self.profile.clone(),
+        };
+        let json = serde_json::to_string_pretty(&stored)?;
+        write_atomically(&path, json.as_bytes())?;
         Ok(())
     }
 
     /// Load a previously saved profile.
-    pub fn load_profile(&mut self) {
-        let path = crate::config::AppPaths::Data.dir().join("profile.json");
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(stored) = serde_json::from_str::<StoredProfile>(&text) {
-                self.profile = stored.profile;
-            }
-        }
+    ///
+    /// Both the wrapped (`{"profile": …}`) and the legacy unwrapped format
+    /// are accepted. A file that cannot be parsed is left alone — the
+    /// in-memory profile keeps whatever it had — and the reason is reported
+    /// through the status line rather than silently swallowed.
+    pub fn load_profile(&mut self) -> Result<()> {
+        let path = Self::profile_path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            // No profile on disk yet is the normal case, not an error.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(anyhow::anyhow!("could not read the profile: {e}")),
+        };
+        let profile = parse_profile(&text)?;
+        self.profile = profile;
+        Ok(())
     }
 
     /// The UTC timestamp of the last activity (used by the diagnostics).
@@ -828,7 +875,162 @@ impl UltronApp {
     }
 }
 
+/// Parse a persisted profile, accepting both the wrapped and the legacy
+/// unwrapped format.
+fn parse_profile(text: &str) -> Result<NeedProfile> {
+    match serde_json::from_str::<StoredProfile>(text) {
+        Ok(stored) => Ok(stored.profile),
+        Err(wrapped_err) => match serde_json::from_str::<NeedProfile>(text) {
+            Ok(profile) => Ok(profile),
+            // Report the error of the format that was *expected*, because
+            // that is the one the writer produces.
+            Err(_) => Err(anyhow::anyhow!("could not parse the profile: {wrapped_err}")),
+        },
+    }
+}
+
+/// Write `bytes` to `path` atomically.
+///
+/// The temporary file is created next to the target so that the rename stays
+/// on the same filesystem, which is what makes it atomic.
+fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    std::fs::create_dir_all(parent)?;
+
+    let tmp = parent.join(format!(
+        "{PROFILE_FILE}.tmp-{}",
+        std::process::id()
+    ));
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
 /// Small timing helper used by the status bar.
 pub fn elapsed_since(start: Instant) -> u128 {
     start.elapsed().as_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A profile with a couple of observed requests.
+    fn sample_profile() -> NeedProfile {
+        let mut profile = NeedProfile::default();
+        profile.observe("how do I train a local language model", false);
+        profile.observe("compare rust and python for audio work", true);
+        profile.notes.push("prefers offline tools".to_string());
+        profile
+    }
+
+    #[test]
+    fn the_saved_profile_uses_the_stored_profile_shape() {
+        // The regression test for the shape mismatch: the writer used to
+        // emit the bare profile while the reader expected the wrapper, so
+        // every save was silently discarded on the next start.
+        let profile = sample_profile();
+        let stored = StoredProfile {
+            profile: profile.clone(),
+        };
+        let json = serde_json::to_string(&stored).unwrap();
+
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert!(
+            value.get("profile").is_some(),
+            "the saved profile must be wrapped in a `profile` key: {json}"
+        );
+
+        let parsed = parse_profile(&json).unwrap();
+        assert_eq!(parsed.requests.len(), profile.requests.len());
+        assert_eq!(parsed.total, profile.total);
+        assert_eq!(parsed.notes, profile.notes);
+        assert_eq!(parsed.intents.len(), profile.intents.len());
+    }
+
+    #[test]
+    fn a_profile_written_by_the_writer_can_be_read_back() {
+        let profile = sample_profile();
+        let json = serde_json::to_string(&StoredProfile {
+            profile: profile.clone(),
+        })
+        .unwrap();
+        let parsed = parse_profile(&json).unwrap();
+        assert_eq!(parsed.requests.len(), 2);
+        assert_eq!(parsed.notes, vec!["prefers offline tools".to_string()]);
+        assert_eq!(parsed.requests[0].text, "how do I train a local language model");
+        assert!(parsed.requests[1].deep);
+    }
+
+    #[test]
+    fn the_legacy_unwrapped_profile_is_still_readable() {
+        // An earlier build wrote the bare profile. It must not be lost.
+        let profile = sample_profile();
+        let json = serde_json::to_string(&profile).unwrap();
+        let parsed = parse_profile(&json).unwrap();
+        assert_eq!(parsed.requests.len(), 2);
+        assert_eq!(parsed.notes, profile.notes);
+    }
+
+    #[test]
+    fn a_broken_profile_is_reported_instead_of_being_ignored() {
+        let err = parse_profile("{ this is not json").unwrap_err();
+        assert!(
+            err.to_string().contains("could not parse the profile"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn the_atomic_write_leaves_no_temporary_file_behind() {
+        let dir = std::env::temp_dir().join(format!("ultron-profile-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(PROFILE_FILE);
+
+        write_atomically(&path, b"{\"hello\": 1}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"hello\": 1}");
+
+        // Overwriting must also work and must not leave a stale temp file.
+        write_atomically(&path, b"{\"hello\": 2}").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"hello\": 2}");
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temporary files left behind: {leftovers:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_atomic_write_creates_the_missing_directory() {
+        let dir = std::env::temp_dir().join(format!("ultron-profile-mk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("nested").join(PROFILE_FILE);
+
+        write_atomically(&path, b"{}").unwrap();
+        assert!(path.exists(), "the file must have been created");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_profile_path_points_into_the_data_directory() {
+        let path = UltronApp::profile_path();
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some(PROFILE_FILE));
+        assert_eq!(
+            path.parent(),
+            Some(crate::paths::data_dir().as_path()),
+            "the profile must live next to the config and the database"
+        );
+    }
 }

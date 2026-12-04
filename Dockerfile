@@ -95,7 +95,17 @@ ENV ESPEAK_NG_DATA_PATH=/usr/share/espeak-ng-data
 # This stage collects every runtime library into one directory so that the
 # `runtime` image can ship them and the test stage can run the binary
 # without a host-wide installation.
-FROM builder AS runtime-libs
+FROM builder AS compiled
+RUN bash scripts/build.sh --release
+
+FROM node:22-bookworm-slim AS web-build
+WORKDIR /web
+COPY web/package*.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
+FROM compiled AS runtime-libs
 
 RUN mkdir -p /runtime-libs && \
     find /build/target -name 'libsherpa-onnx-c-api.so' -exec cp -a {} /runtime-libs/ \; && \

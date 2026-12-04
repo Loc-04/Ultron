@@ -24,6 +24,8 @@ services:
       # The source tree is bind-mounted, so `docker compose up build` always
       # compiles the *working* tree. Editing a file and re-running the
       # command is a full build+test cycle without rebuilding the image.
+      - ./ultron/Cargo.toml:/build/Cargo.toml
+      - ./ultron/Cargo.lock:/build/Cargo.lock
       - ./ultron/src:/build/src
       - ./ultron/tests:/build/tests
       - ./ultron/examples:/build/examples
@@ -50,6 +52,26 @@ services:
       bash -c "bash scripts/build.sh --release &&
                cargo test --release --locked &&
                ./target/release/ultron --self-test"
+
+  server:
+    image: ultron-server:local
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    ports:
+      - "127.0.0.1:${ULTRON_PORT:-4760}:4760"
+    volumes:
+      - ./data:/data
+    environment:
+      ULTRON_HOME: /data
+      ULTRON_TOKEN: ${ULTRON_TOKEN:-}
+      ULTRON_PORT: "4760"
+      ULTRON_WEB_DIR: /app/web/dist
+    entrypoint: ["/usr/local/bin/ultron-server"]
+    command: []
+    init: true
+    restart: "no"
 
   verify:
     build:
@@ -94,22 +116,22 @@ services:
         base=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
         tts=https://github.com/rhasspy/piper/releases/download/2023.11.14-2
         get() {
-          if [ -s "$2" ]; then
+          if [ -s "$$2" ]; then
             echo "[skip] $2"
           else
             echo "[get ] $2"
-            curl -sSL --retry 3 --fail -o "$2" "$1"
+            curl -sSL --retry 3 --fail -o "$$2" "$$1"
           fi
         }
         mkdir -p asr tts
-        get "$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/encoder.onnx
-        get "$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/decoder.onnx
-        get "$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/joiner.onnx
-        get "$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/tokens.txt" asr/tokens.txt
-        get "$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/bpe.model" asr/bpe.model
-        get "$tts/en/en_US-amy-low.onnx" tts/en_US-amy-low.onnx
-        get "$tts/en/en_US-amy-low.onnx.json" tts/en_US-amy-low.onnx.json
-        get "$tts/en/tokens.txt" tts/en_tokens.txt
+        get "$$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/encoder.onnx
+        get "$$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/decoder.onnx
+        get "$$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/joiner.onnx
+        get "$$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/tokens.txt" asr/tokens.txt
+        get "$$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/bpe.model" asr/bpe.model
+        get "$$tts/en/en_US-amy-low.onnx" tts/en_US-amy-low.onnx
+        get "$$tts/en/en_US-amy-low.onnx.json" tts/en_US-amy-low.onnx.json
+        get "$$tts/en/tokens.txt" tts/en_tokens.txt
         echo 'models ready'
 
 volumes:

@@ -329,6 +329,106 @@ pub fn store_query(
     Ok(())
 }
 
+/// What a backfill run produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackfillReport {
+    /// How many units got an embedding.
+    pub embedded: usize,
+    /// How many units already had one and were left alone.
+    pub skipped: usize,
+    /// Why the backfill stopped early, if it did.
+    pub error: Option<String>,
+}
+
+impl BackfillReport {
+    /// Whether the backfill covered everything it was asked to.
+    pub fn is_complete(&self) -> bool {
+        self.error.is_none()
+    }
+}
+
+/// The units that have no embedding for the given model.
+pub fn units_without_embedding(
+    conn: &rusqlite::Connection,
+    model: &str,
+    limit: usize,
+) -> Result<Vec<(i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT u.id, u.body
+           FROM unit u
+      LEFT JOIN unit_embedding e
+             ON e.unit_id = u.id AND e.model = ?1
+          WHERE e.unit_id IS NULL
+          ORDER BY u.id
+          LIMIT ?2",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![model, limit as i64], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+/// Embed every unit that has no embedding yet for the given model.
+///
+/// # Why this exists
+///
+/// A corpus is built over time, and the embedding model may be installed
+/// long after the first pages were stored — or never at all. Without a
+/// backfill, the units that were ingested before the model existed are
+/// invisible to the semantic channel: a hybrid search finds the new
+/// material and silently ignores the old, which is worse than a purely
+/// lexical search because the user cannot tell what happened.
+///
+/// The backfill closes the gap: it walks the units that have no embedding
+/// for this model and writes one.
+///
+/// # The contract
+///
+/// * It is **idempotent**: a unit that already has an embedding for the
+///   model is skipped, so running it twice changes nothing.
+/// * It is **interruptible**: the units are processed in id order and the
+///   function can be stopped and resumed.
+/// * It **reports** what it did and what it could not do; it never
+///   destroys an embedding that is already there.
+pub fn backfill_embeddings(
+    conn: &rusqlite::Connection,
+    embedder: &mut Embedder,
+    limit: usize,
+) -> Result<BackfillReport> {
+    let model = embedder.model_name().to_string();
+    let pending = units_without_embedding(conn, &model, limit)?;
+    let mut report = BackfillReport::default();
+
+    for (unit_id, body) in pending {
+        match embedder.embed(&body) {
+            Ok(vector) => {
+                store(conn, unit_id, &model, &vector)?;
+                report.embedded += 1;
+            }
+            Err(e) => {
+                // The backfill stops at the first failure rather than
+                // hammering a broken model: the caller can report the
+                // reason and try again later.
+                report.error = Some(format!("the embedding model failed on unit {unit_id}: {e}"));
+                break;
+            }
+        }
+    }
+
+    // The units that were skipped are the ones that already had an
+    // embedding: they are counted so the report describes the whole
+    // corpus, not only the part that was written.
+    let total: i64 = conn.query_row("SELECT count(*) FROM unit", [], |r| r.get(0))?;
+    let covered: i64 = conn.query_row(
+        "SELECT count(*) FROM unit_embedding WHERE model = ?1",
+        [&model],
+        |r| r.get(0),
+    )?;
+    report.skipped = (total - covered).max(0) as usize;
+
+    Ok(report)
+}
+
 /// Whether the embedding model is installed in the given models directory.
 pub fn is_installed(models_dir: &Path) -> bool {
     models_dir.join("embed").join("model.onnx").exists()

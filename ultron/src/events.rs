@@ -138,6 +138,322 @@ pub struct DayCount {
     pub count: i64,
 }
 
+/// The weekday of a heat-map cell, with **Monday** as the first.
+///
+/// The order is fixed and explicit rather than derived from the platform's
+/// locale, so a heat map laid out on one machine is laid out identically on
+/// every other one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Weekday {
+    /// Monday.
+    Mon,
+    /// Tuesday.
+    Tue,
+    /// Wednesday.
+    Wed,
+    /// Thursday.
+    Thu,
+    /// Friday.
+    Fri,
+    /// Saturday.
+    Sat,
+    /// Sunday.
+    Sun,
+}
+
+impl Weekday {
+    /// The number of days from Monday, 0..=6.
+    pub fn index(&self) -> usize {
+        match self {
+            Weekday::Mon => 0,
+            Weekday::Tue => 1,
+            Weekday::Wed => 2,
+            Weekday::Thu => 3,
+            Weekday::Fri => 4,
+            Weekday::Sat => 5,
+            Weekday::Sun => 6,
+        }
+    }
+
+    /// The short label shown in the heat map header.
+    pub fn short_label(&self) -> &'static str {
+        match self {
+            Weekday::Mon => "Mon",
+            Weekday::Tue => "Tue",
+            Weekday::Wed => "Wed",
+            Weekday::Thu => "Thu",
+            Weekday::Fri => "Fri",
+            Weekday::Sat => "Sat",
+            Weekday::Sun => "Sun",
+        }
+    }
+
+    /// The weekday of a Unix timestamp, in **UTC**.
+    ///
+    /// The calculation is done on the UTC calendar on purpose. A local-time
+    /// weekday would put an event at 23:30 local time on a different weekday
+    /// than the same event seen from another machine, and a heat map whose
+    /// cells move when the user travels is a heat map that lies.
+    pub fn of(ts: i64) -> Weekday {
+        use chrono::{DateTime, Datelike, Utc};
+        let dt: DateTime<Utc> = Utc
+            .timestamp_opt(ts, 0)
+            .single()
+            .unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap());
+        match dt.weekday().num_days_from_monday() {
+            0 => Weekday::Mon,
+            1 => Weekday::Tue,
+            2 => Weekday::Wed,
+            3 => Weekday::Thu,
+            4 => Weekday::Fri,
+            5 => Weekday::Sat,
+            _ => Weekday::Sun,
+        }
+    }
+}
+
+/// The hour of a day, in **UTC**, 0..=23.
+pub fn utc_hour(ts: i64) -> usize {
+    use chrono::{DateTime, Timelike, Utc};
+    let dt: DateTime<Utc> = Utc
+        .timestamp_opt(ts, 0)
+        .single()
+        .unwrap_or_else(|| Utc.timestamp_opt(0, 0).unwrap());
+    dt.hour() as usize
+}
+
+/// The hour of a day, in **UTC**, as a zero-padded `HH` string.
+pub fn utc_hour_label(ts: i64) -> String {
+    format!("{:02}", utc_hour(ts))
+}
+
+/// One cell of the hourly × weekday heat map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HourWeekdayCell {
+    /// The weekday of the cell.
+    pub weekday: Weekday,
+    /// The hour of the cell, in UTC, 0..=23.
+    pub hour: usize,
+    /// How many events fall into the cell.
+    pub count: i64,
+}
+
+/// The hourly × weekday heat map.
+///
+/// The array is a **dense** 7 × 24 grid: every cell is present, including the
+/// empty ones. A sparse representation would make "no activity at 03:00 on
+/// Tuesday" indistinguishable from "not measured", and a heat map that has
+/// to guess is a heat map that lies.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HourWeekdayHeatmap {
+    /// The 168 cells, indexed by `weekday * 24 + hour`.
+    pub cells: Vec<HourWeekdayCell>,
+    /// The largest cell count, for scaling the colour.
+    pub max: i64,
+}
+
+impl HourWeekdayHeatmap {
+    /// Build the grid from the events in a period.
+    pub fn build(conn: &Connection, period: Period) -> Result<HourWeekdayHeatmap> {
+        let mut stmt = conn.prepare("SELECT ts FROM event WHERE ts >= ?1 ORDER BY ts")?;
+        let timestamps = stmt
+            .query_map([period.start().unwrap_or(0)], |r| r.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut counts = vec![0i64; 7 * 24];
+        for ts in timestamps {
+            let idx = Weekday::of(ts).index() * 24 + utc_hour(ts);
+            counts[idx] += 1;
+        }
+
+        let cells = (0..7)
+            .flat_map(|w| {
+                (0..24).map(move |h| {
+                    let weekday = match w {
+                        0 => Weekday::Mon,
+                        1 => Weekday::Tue,
+                        2 => Weekday::Wed,
+                        3 => Weekday::Thu,
+                        4 => Weekday::Fri,
+                        5 => Weekday::Sat,
+                        _ => Weekday::Sun,
+                    };
+                    HourWeekdayCell {
+                        weekday,
+                        hour: h,
+                        count: counts[w * 24 + h],
+                    }
+                })
+            })
+            .collect();
+
+        let max = counts.iter().copied().max().unwrap_or(0);
+        Ok(HourWeekdayHeatmap { cells, max })
+    }
+
+    /// The count of a single cell.
+    pub fn count_at(&self, weekday: Weekday, hour: usize) -> i64 {
+        self.cells
+            .get(weekday.index() * 24 + hour)
+            .map(|c| c.count)
+            .unwrap_or(0)
+    }
+
+    /// The grid as a flat array of counts, row-major by weekday then hour.
+    pub fn as_counts(&self) -> Vec<i64> {
+        self.cells.iter().map(|c| c.count).collect()
+    }
+}
+
+/// The state of a *day* in the engine-date heat map.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DayState {
+    /// The engine reported no date for this day.
+    ///
+    /// This is **not** the same as a day with zero activity: "the engine did
+    /// not say when the page was published" is a *missing measurement*, and
+    /// a chart that renders it as a zero claims the page was published on
+    /// the epoch. The two are kept apart on purpose.
+    Unknown,
+    /// The engine reported a date, and the day had no activity.
+    Zero,
+    /// The engine reported a date, and the day had this much activity.
+    Counted(i64),
+}
+
+/// One cell of the engine-date heat map.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineDateCell {
+    /// The day, as a Unix timestamp at midnight UTC.
+    pub day: i64,
+    /// The state of the day.
+    pub state: DayState,
+}
+
+/// The engine-date heat map.
+///
+/// This is the heat map of *when the pages were published*, as opposed to
+/// when Ultron captured them. The two can be very different: a page written
+/// in 2019 is captured today.
+///
+/// The map keeps three states apart:
+///
+/// * **Counted** — the engine told us the date and there was activity.
+/// * **Zero** — the engine told us the date and there was no activity.
+/// * **Unknown** — the engine never told us the date.
+///
+/// Merging `Unknown` into `Zero` would silently claim that every undated
+/// page was published on 1 January 1970.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EngineDateHeatmap {
+    /// The cells, ordered by day.
+    pub cells: Vec<EngineDateCell>,
+    /// The largest counted cell, for scaling the colour.
+    pub max: i64,
+    /// How many cells are in the `Unknown` state.
+    pub unknown: usize,
+}
+
+impl EngineDateHeatmap {
+    /// Build the map from the corpus.
+    ///
+    /// A unit counts towards the day its engine reported (`origin_at`), and
+    /// towards the day it was captured (`created_at`) when the engine
+    /// reported nothing. The `origin_at` column is nullable precisely so
+    /// that "we do not know" stays distinguishable from "it was published
+    /// then".
+    pub fn build(conn: &Connection, period: Period) -> Result<EngineDateHeatmap> {
+        let start = period.start().unwrap_or(0);
+        let mut stmt = conn.prepare(
+            "SELECT created_at, origin_at FROM unit WHERE created_at >= ?1 ORDER BY created_at",
+        )?;
+        let rows = stmt
+            .query_map([start], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        // A day can be reached twice: once through a reported publication
+        // date and once through a capture date.
+        let mut counted: std::collections::BTreeMap<i64, i64> =
+            std::collections::BTreeMap::new();
+        let mut unknown_days: std::collections::BTreeSet<i64> =
+            std::collections::BTreeSet::new();
+
+        for (created_at, origin_at) in rows {
+            match origin_at {
+                Some(origin) => {
+                    *counted.entry(Granularity::Day.bucket_start(origin)).or_insert(0) += 1;
+                }
+                None => {
+                    // The publication date is unknown. The day itself is
+                    // known — the capture happened — but whether the page
+                    // was written that day is not. The day is therefore
+                    // *unknown*, not *zero*.
+                    unknown_days.insert(Granularity::Day.bucket_start(created_at));
+                }
+            }
+        }
+
+        let mut cells = Vec::new();
+        let mut max = 0i64;
+        let mut unknown = 0usize;
+
+        let mut days: std::collections::BTreeSet<i64> = counted.keys().copied().collect();
+        days.extend(unknown_days.iter().copied());
+
+        for day in days {
+            let count = counted.get(&day).copied().unwrap_or(0);
+            if count > 0 {
+                max = max.max(count);
+                cells.push(EngineDateCell {
+                    day,
+                    state: DayState::Counted(count),
+                });
+            } else if unknown_days.contains(&day) {
+                unknown += 1;
+                cells.push(EngineDateCell {
+                    day,
+                    state: DayState::Unknown,
+                });
+            } else {
+                cells.push(EngineDateCell {
+                    day,
+                    state: DayState::Zero,
+                });
+            }
+        }
+
+        Ok(EngineDateHeatmap {
+            cells,
+            max,
+            unknown,
+        })
+    }
+
+    /// The number of days in each state.
+    pub fn state_counts(&self) -> (usize, usize, usize) {
+        let mut unknown = 0;
+        let mut zero = 0;
+        let mut counted = 0;
+        for cell in &self.cells {
+            match cell.state {
+                DayState::Unknown => unknown += 1,
+                DayState::Zero => zero += 1,
+                DayState::Counted(_) => counted += 1,
+            }
+        }
+        (unknown, zero, counted)
+    }
+}
+
+/// The label of the time zone every heat map is computed in.
+///
+/// The heat maps are computed in **UTC**, and this constant says so out
+/// loud, so a consumer of the JSON export never has to guess whether the
+/// grid is local or UTC.
+pub const HEATMAP_TIMEZONE: &str = "UTC";
+
 /// How the timeline is bucketed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Granularity {
@@ -499,5 +815,139 @@ mod tests {
         assert_eq!(stats.units, 4);
         assert_eq!(stats.db_bytes, 1234);
         assert!(stats.events >= 4);
+    }
+
+    // --- The heat maps ----------------------------------------------------
+    //
+    // The heat maps are the part of the dashboard that is easiest to get
+    // subtly wrong, and a subtly wrong heat map is worse than no heat map:
+    // it looks like data.
+
+    /// A timestamp at a given UTC hour on a given UTC weekday.
+    ///
+    /// 2024-01-01 was a Monday, so the weekday of an offset from that day
+    /// is known without consulting a calendar.
+    fn ts_at(weekday: usize, hour: i64) -> i64 {
+        // 2024-01-01T00:00:00Z == 1704067200
+        1_704_067_200 + (weekday as i64) * 86_400 + hour * 3_600
+    }
+
+    #[test]
+    fn the_weekday_is_computed_in_utc() {
+        // 2024-01-01 is a Monday.
+        assert_eq!(Weekday::of(ts_at(0, 0)), Weekday::Mon);
+        assert_eq!(Weekday::of(ts_at(1, 0)), Weekday::Tue);
+        assert_eq!(Weekday::of(ts_at(5, 0)), Weekday::Sat);
+        assert_eq!(Weekday::of(ts_at(6, 0)), Weekday::Sun);
+        // A Sunday at 23:00 UTC is still a Sunday, even though in many
+        // local zones it is already Monday.
+        assert_eq!(Weekday::of(ts_at(6, 23)), Weekday::Sun);
+    }
+
+    #[test]
+    fn the_hour_is_computed_in_utc() {
+        assert_eq!(utc_hour(ts_at(0, 0)), 0);
+        assert_eq!(utc_hour(ts_at(0, 13)), 13);
+        assert_eq!(utc_hour(ts_at(0, 23)), 23);
+        assert_eq!(utc_hour_label(ts_at(0, 7)), "07");
+    }
+
+    #[test]
+    fn the_hour_weekday_heatmap_is_a_dense_grid() {
+        let conn = db::open_in_memory().unwrap();
+        conn.execute(
+            "INSERT INTO event(ts, kind, subject, meta) VALUES (?1, 'search', 'q', '{}')",
+            [ts_at(0, 9)],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO event(ts, kind, subject, meta) VALUES (?1, 'search', 'q', '{}')",
+            [ts_at(0, 9)],
+        )
+        .unwrap();
+
+        let map = HourWeekdayHeatmap::build(&conn, Period::All).unwrap();
+
+        // 7 weekdays x 24 hours, always.
+        assert_eq!(map.cells.len(), 168);
+        assert_eq!(map.as_counts().len(), 168);
+
+        // The two events landed on Monday 09:00.
+        assert_eq!(map.count_at(Weekday::Mon, 9), 2);
+        assert_eq!(map.count_at(Weekday::Mon, 10), 0);
+        assert_eq!(map.count_at(Weekday::Tue, 9), 0);
+        assert_eq!(map.max, 2);
+    }
+
+    #[test]
+    fn the_hour_weekday_heatmap_is_empty_but_still_dense() {
+        let conn = db::open_in_memory().unwrap();
+        let map = HourWeekdayHeatmap::build(&conn, Period::All).unwrap();
+        assert_eq!(map.cells.len(), 168);
+        assert!(map.cells.iter().all(|c| c.count == 0));
+        assert_eq!(map.max, 0);
+    }
+
+    #[test]
+    fn the_engine_date_heatmap_separates_unknown_from_zero() {
+        let conn = db::open_in_memory().unwrap();
+        let base = ts_at(0, 12);
+
+        // One unit whose engine date is known.
+        conn.execute(
+            "INSERT INTO unit(kind, title, url, body, source, created_at, origin_at, content_hash)
+             VALUES ('web', 't', 'u', 'b', 'bing', ?1, ?2, 'h1')",
+            rusqlite::params![base, ts_at(3, 0)],
+        )
+        .unwrap();
+        // One unit whose engine date is unknown.
+        conn.execute(
+            "INSERT INTO unit(kind, title, url, body, source, created_at, origin_at, content_hash)
+             VALUES ('web', 't', 'u', 'b', 'bing', ?1, NULL, 'h2')",
+            [base + 86_400],
+        )
+        .unwrap();
+
+        let map = EngineDateHeatmap::build(&conn, Period::All).unwrap();
+
+        let counted: Vec<_> = map
+            .cells
+            .iter()
+            .filter(|c| matches!(c.state, DayState::Counted(_)))
+            .collect();
+        let unknown: Vec<_> = map
+            .cells
+            .iter()
+            .filter(|c| c.state == DayState::Unknown)
+            .collect();
+
+        assert_eq!(counted.len(), 1, "the dated unit must be counted");
+        assert_eq!(counted[0].day, ts_at(3, 0), "it lands on its origin day");
+        assert_eq!(counted[0].state, DayState::Counted(1));
+
+        assert_eq!(unknown.len(), 1, "the undated unit must be unknown");
+        assert_eq!(unknown[0].day, ts_at(1, 0), "it lands on its capture day");
+        assert_eq!(unknown[0].state, DayState::Unknown);
+
+        // The two states are counted separately.
+        let (u, z, c) = map.state_counts();
+        assert_eq!((u, z, c), (1, 0, 1));
+    }
+
+    #[test]
+    fn the_engine_date_heatmap_reports_the_maximum() {
+        let conn = db::open_in_memory().unwrap();
+        let base = ts_at(0, 12);
+        for i in 0..3 {
+            conn.execute(
+                "INSERT INTO unit(kind, title, url, body, source, created_at, origin_at, content_hash)
+                 VALUES ('web', 't', 'u', 'b', 'bing', ?1, ?2, ?3)",
+                rusqlite::params![base + i, ts_at(2, 0), format!("h{i}")],
+            )
+            .unwrap();
+        }
+        let map = EngineDateHeatmap::build(&conn, Period::All).unwrap();
+        assert_eq!(map.max, 3);
+        assert_eq!(map.state_counts().2, 1);
     }
 }

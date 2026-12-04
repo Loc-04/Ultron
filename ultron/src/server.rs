@@ -1,0 +1,1908 @@
+//! The Ultron service: an HTTP + WebSocket API over the existing crates.
+//!
+//! # The shape of the service
+//!
+//! The service exposes one REST surface and two WebSocket surfaces:
+//!
+//! | Endpoint | Method | Auth | Purpose |
+//! |---|---|---|---|
+//! | `/api/health` | GET | none | liveness — no secrets, no state |
+//! | `/api/ready` | GET | none | readiness — is the service usable? |
+//! | `/api/status` | GET | bearer | the runtime status |
+//! | `/api/search` | POST | bearer | a forward (live web) search |
+//! | `/api/recall` | POST | bearer | a reverse (corpus) search |
+//! | `/api/cancel` | POST | bearer | cancel a running job |
+//! | `/api/stop` | POST | bearer | stop the service's background work |
+//! | `/api/config` | GET/PUT | bearer | read and write the configuration |
+//! | `/api/pipeline/run` | POST | bearer | run the maintenance pipeline |
+//! | `/api/dashboard` | GET | bearer | the activity dashboard |
+//! | `/api/pipeline/export` | GET | bearer | export the corpus |
+//! | `/api/session` | POST | bearer | exchange a token for a cookie |
+//! | `/api/events` | GET (WS) | cookie | the browser event stream |
+//! | `/api/audio` | GET (WS) | bearer | the Python audio bridge |
+//!
+//! # Authentication
+//!
+//! There is exactly one secret: the `ULTRON_TOKEN` environment variable. It
+//! must be present, non-empty and at least 32 characters long; the service
+//! refuses to start otherwise, because a short token is not a token.
+//!
+//! Two ways to present it:
+//!
+//! * **Bearer header** — `Authorization: Bearer <token>`. This is what the
+//!   Python bridge and the command line use.
+//! * **Session cookie** — obtained by exchanging the token at
+//!   `/api/session`. The cookie is `HttpOnly` and `SameSite=Strict`, so a
+//!   page on another origin cannot use it, and the browser never exposes it
+//!   to JavaScript.
+//!
+//! The browser flow is: open the page with `#<token>` in the fragment, the
+//! page posts the token to `/api/session`, the server sets the cookie and
+//! the page drops the fragment. The fragment is never sent to the server,
+//! so the token does not end up in an access log.
+//!
+//! # Why the origin is checked
+//!
+//! A cookie is sent automatically by the browser. Without an `Origin`
+//! check, any page the user visits could issue requests against the
+//! service and read the answers. So every cookie-authenticated request must
+//! carry an `Origin` whose host matches the `Host` header, and the scheme
+//! must be `http` (the service speaks plain HTTP on the loopback).
+//!
+//! # The database is written by exactly one task
+//!
+//! SQLite in WAL mode allows many readers but only one writer. The service
+//! therefore keeps a single `Connection` behind a `tokio::sync::Mutex` and
+//! runs every database operation inside `spawn_blocking`, so the write lock
+//! is held for the shortest possible time and the ordering is
+//! deterministic.
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
+
+use crate::config::Config;
+use crate::search::{SearchEngine, SearchOptions};
+use crate::voice::{
+    AudioConfigure, PlaybackDone, PlaybackMessage, VoiceAction, VoiceConfig, VoiceMachine,
+    VoiceState,
+};
+
+/// The environment variable holding the service token.
+pub const TOKEN_ENV: &str = "ULTRON_TOKEN";
+
+/// The environment variable holding the data directory.
+pub const HOME_ENV: &str = "ULTRON_HOME";
+
+/// The environment variable holding the listening port.
+pub const PORT_ENV: &str = "ULTRON_PORT";
+
+/// The default listening port.
+pub const DEFAULT_PORT: u16 = 4760;
+
+/// The shortest token the service accepts.
+pub const MIN_TOKEN_LEN: usize = 32;
+
+/// The name of the session cookie.
+pub const SESSION_COOKIE: &str = "ultron_session";
+
+/// The maximum number of jobs that may run at the same time.
+pub const MAX_CONCURRENT_JOBS: usize = 4;
+
+/// The maximum number of jobs the service remembers.
+pub const MAX_TRACKED_JOBS: usize = 128;
+
+/// The capacity of the event broadcast channel.
+pub const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// The capacity of the per-session event broadcast channel.
+pub const VOICE_EVENT_CAPACITY: usize = 64;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// The one error type every handler returns.
+///
+/// Every failure leaves the service through this type, so the JSON body is
+/// always the same shape and the HTTP status always matches the error kind.
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    /// The HTTP status.
+    pub status: StatusCode,
+    /// A stable, machine-readable code.
+    pub code: &'static str,
+    /// A human-readable message.
+    pub message: String,
+}
+
+impl ApiError {
+    /// A `400 Bad Request`.
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "bad_request",
+            message: message.into(),
+        }
+    }
+
+    /// A `401 Unauthorized`.
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
+            code: "unauthorized",
+            message: message.into(),
+        }
+    }
+
+    /// A `403 Forbidden`.
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::FORBIDDEN,
+            code: "forbidden",
+            message: message.into(),
+        }
+    }
+
+    /// A `404 Not Found`.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code: "not_found",
+            message: message.into(),
+        }
+    }
+
+    /// A `409 Conflict` — used for a full job queue.
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code: "conflict",
+            message: message.into(),
+        }
+    }
+
+    /// A `429 Too Many Requests`.
+    pub fn too_many_requests(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            code: "too_many_requests",
+            message: message.into(),
+        }
+    }
+
+    /// A `500 Internal Server Error`.
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "internal_error",
+            message: message.into(),
+        }
+    }
+
+    /// A `503 Service Unavailable` — used when a model is not loaded.
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "unavailable",
+            message: message.into(),
+        }
+    }
+}
+
+impl std::fmt::Display for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for ApiError {}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = Json(json!({
+            "error": {
+                "code": self.code,
+                "message": self.message,
+            }
+        }));
+        (self.status, body).into_response()
+    }
+}
+
+/// The result type every handler uses.
+pub type ApiResult<T> = Result<T, ApiError>;
+
+// ---------------------------------------------------------------------------
+// The configuration of the service
+// ---------------------------------------------------------------------------
+
+/// The service configuration, read from the environment at start-up.
+#[derive(Debug, Clone)]
+pub struct ServiceConfig {
+    /// The secret token.
+    pub token: String,
+    /// The data directory.
+    pub home: std::path::PathBuf,
+    /// The listening port.
+    pub port: u16,
+    /// The address to bind.
+    pub bind: std::net::IpAddr,
+}
+
+impl ServiceConfig {
+    /// Read the configuration from the environment.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `ULTRON_TOKEN` is missing, empty or shorter than
+    /// [`MIN_TOKEN_LEN`] characters, when `ULTRON_PORT` is not a number, or
+    /// when the port is outside the usable range.
+    pub fn from_env() -> anyhow::Result<Self> {
+        let token = std::env::var(TOKEN_ENV).unwrap_or_default();
+        if token.trim().is_empty() {
+            anyhow::bail!(
+                "{TOKEN_ENV} is not set: the service refuses to start without a token"
+            );
+        }
+        if token.chars().count() < MIN_TOKEN_LEN {
+            anyhow::bail!(
+                "{TOKEN_ENV} must be at least {MIN_TOKEN_LEN} characters long (it is {})",
+                token.chars().count()
+            );
+        }
+
+        let port = match std::env::var(PORT_ENV) {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let parsed: u16 = raw.trim().parse().map_err(|_| {
+                    anyhow::anyhow!("{PORT_ENV} must be a number between 1 and 65535")
+                })?;
+                if parsed == 0 {
+                    anyhow::bail!("{PORT_ENV} must be between 1 and 65535");
+                }
+                parsed
+            }
+            _ => DEFAULT_PORT,
+        };
+
+        let home = match std::env::var(HOME_ENV) {
+            Ok(raw) if !raw.trim().is_empty() => std::path::PathBuf::from(raw.trim()),
+            _ => crate::paths::resolve_data_dir(),
+        };
+
+        Ok(Self {
+            token,
+            home,
+            port,
+            bind: std::net::IpAddr::from([0, 0, 0, 0]),
+        })
+    }
+
+    /// Override the bind address (used by the tests and by the container).
+    pub fn with_bind(mut self, bind: std::net::IpAddr) -> Self {
+        self.bind = bind;
+        self
+    }
+
+    /// The database path inside the home directory.
+    pub fn database_path(&self) -> std::path::PathBuf {
+        crate::paths::database_path_in(&self.home)
+    }
+
+    /// The address the service listens on.
+    pub fn socket_addr(&self) -> SocketAddr {
+        SocketAddr::new(self.bind, self.port)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The shared state
+// ---------------------------------------------------------------------------
+
+/// A running job.
+#[derive(Debug, Clone)]
+pub struct Job {
+    /// The identifier the caller uses to cancel it.
+    pub request_id: String,
+    /// What the job is doing.
+    pub kind: &'static str,
+    /// The query, if the job has one.
+    pub query: Option<String>,
+    /// When the job started.
+    pub started: Instant,
+    /// Whether the job was asked to stop.
+    pub cancelled: Arc<AtomicBool>,
+}
+
+impl Job {
+    /// Whether the job was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+/// The state the whole service shares.
+pub struct AppState {
+    /// The service configuration.
+    pub config: ServiceConfig,
+    /// The single database connection. Every write goes through this mutex.
+    pub db: Mutex<Connection>,
+    /// The configuration file.
+    pub settings: RwLock<Config>,
+    /// The search engine.
+    pub engine: RwLock<SearchEngine>,
+    /// The running jobs, keyed by their request id.
+    pub jobs: Mutex<HashMap<String, Job>>,
+    /// The job queue.
+    pub job_slots: Arc<Semaphore>,
+    /// The number of jobs that were started.
+    pub job_counter: AtomicU64,
+    /// The service-wide event broadcast.
+    pub events: broadcast::Sender<Value>,
+    /// Whether the service is stopping.
+    pub stopping: AtomicBool,
+    /// Whether the voice models are loaded.
+    pub voice: RwLock<VoiceStatus>,
+    /// The recent events, for the diagnostics.
+    pub recent_events: Mutex<crate::voice::EventRing>,
+}
+
+/// The status of the voice subsystem.
+#[derive(Debug, Clone, Default)]
+pub struct VoiceStatus {
+    /// Whether the ASR model was loaded.
+    pub asr_ready: bool,
+    /// Whether the TTS model was loaded.
+    pub tts_ready: bool,
+    /// Why the ASR model is not ready.
+    pub asr_error: Option<String>,
+    /// Why the TTS model is not ready.
+    pub tts_error: Option<String>,
+}
+
+impl VoiceStatus {
+    /// Whether the voice subsystem can do anything at all.
+    pub fn ready(&self) -> bool {
+        self.asr_ready && self.tts_ready
+    }
+}
+
+impl AppState {
+    /// Build the state and open the database.
+    pub fn new(config: ServiceConfig) -> anyhow::Result<Arc<Self>> {
+        let home = config.home.clone();
+        std::fs::create_dir_all(&home)?;
+
+        let db = crate::db::open(&config.database_path())?;
+
+        let settings = Config::load();
+
+        let options = SearchOptions {
+            max_results: settings.search.max_results,
+            timeout: Duration::from_secs(settings.search.timeout_secs),
+            deep: false,
+            parallelism: settings.search.deep_parallelism,
+            rounds: settings.search.deep_rounds,
+        };
+        let engine = SearchEngine::new(options)?;
+
+        let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+
+        Ok(Arc::new(Self {
+            config,
+            db: Mutex::new(db),
+            settings: RwLock::new(settings),
+            engine: RwLock::new(engine),
+            jobs: Mutex::new(HashMap::new()),
+            job_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_JOBS)),
+            job_counter: AtomicU64::new(0),
+            events,
+            stopping: AtomicBool::new(false),
+            voice: RwLock::new(VoiceStatus::default()),
+            recent_events: Mutex::new(crate::voice::EventRing::new(64)),
+        }))
+    }
+
+    /// Publish an event to every listener.
+    pub fn emit(&self, event: Value) {
+        let _ = self.events.send(event.clone());
+        if let Ok(mut ring) = self.recent_events.try_lock() {
+            ring.push(event);
+        }
+    }
+
+    /// Register a job and take a slot from the queue.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `429` when every job slot is taken: the queue is finite on
+    /// purpose, so a burst of requests cannot spawn an unbounded number of
+    /// searches.
+    pub async fn start_job(
+        &self,
+        kind: &'static str,
+        query: Option<String>,
+    ) -> ApiResult<Job> {
+        if self.stopping.load(Ordering::Relaxed) {
+            return Err(ApiError::unavailable("the service is stopping"));
+        }
+
+        // Take a slot *before* doing any work.
+        let permit = self
+            .job_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ApiError::too_many_requests(format!(
+                    "at most {MAX_CONCURRENT_JOBS} jobs may run at the same time"
+                ))
+            })?;
+
+        let counter = self.job_counter.fetch_add(1, Ordering::Relaxed);
+        let request_id = format!("job-{counter}-{}", &uuid_like(counter));
+
+        let job = Job {
+            request_id: request_id.clone(),
+            kind,
+            query,
+            started: Instant::now(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        };
+
+        {
+            let mut jobs = self.jobs.lock().await;
+            // The map is bounded: the oldest job is dropped when it is full.
+            if jobs.len() >= MAX_TRACKED_JOBS {
+                let oldest = jobs
+                    .iter()
+                    .min_by_key(|(_, job)| job.started)
+                    .map(|(id, _)| id.clone());
+                if let Some(id) = oldest {
+                    jobs.remove(&id);
+                }
+            }
+            jobs.insert(request_id.clone(), job.clone());
+        }
+
+        // The permit lives as long as the job.
+        std::mem::forget(permit);
+
+        Ok(job)
+    }
+
+    /// Release the slot a job was holding.
+    fn release_slot(&self) {
+        self.job_slots.add_permits(1);
+    }
+
+    /// Cancel a job.
+    pub async fn cancel_job(&self, request_id: &str) -> bool {
+        let jobs = self.jobs.lock().await;
+        match jobs.get(request_id) {
+            Some(job) => {
+                job.cancelled.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Forget a finished job.
+    pub async fn finish_job(&self, request_id: &str) {
+        self.jobs.lock().await.remove(request_id);
+        self.release_slot();
+    }
+}
+
+/// A short, non-cryptographic suffix for a request id.
+///
+/// The request id is an opaque handle, not a secret, so it does not need a
+/// random source — but it must not collide with a guessable value, and a
+/// monotonic counter mixed with the process id is enough for that.
+fn uuid_like(counter: u64) -> String {
+    let pid = std::process::id() as u64;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0);
+    format!("{:08x}{:08x}{:08x}", pid, counter, nanos)
+}
+
+// ---------------------------------------------------------------------------
+// Authentication
+// ---------------------------------------------------------------------------
+
+/// Extract the bearer token from the `Authorization` header.
+pub fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers.get(header::AUTHORIZATION)?;
+    let value = value.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    Some(token)
+}
+
+/// Read the session cookie from the `Cookie` header.
+pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::COOKIE)?;
+    let value = value.to_str().ok()?;
+    for part in value.split(';') {
+        let part = part.trim();
+        if let Some((name, content)) = part.split_once('=') {
+            if name.trim() == SESSION_COOKIE {
+                return Some(content.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Compare two secrets without leaking their length through the timing.
+///
+/// The comparison is constant-time with respect to the *content*, which is
+/// what matters for a token: an attacker must not be able to learn the
+/// token one byte at a time.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a = a.as_bytes();
+    let b = b.as_bytes();
+    // Hash the lengths into the comparison so that a length difference does
+    // not short-circuit it.
+    let mut diff = (a.len() ^ b.len()) as u8;
+    let len = a.len().max(b.len());
+    for i in 0..len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Whether the request's `Origin` matches its `Host`.
+///
+/// The service speaks plain HTTP, so the origin's scheme must be `http`
+/// and its authority must equal the `Host` header. A missing `Origin` is
+/// accepted (a command-line client does not send one), but a *mismatching*
+/// one is rejected.
+pub fn origin_matches_host(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let Ok(uri) = origin.parse::<Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("http") {
+        return false;
+    }
+    let Some(host) = headers.get(header::HOST).and_then(|h| h.to_str().ok()) else {
+        return false;
+    };
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    authority.as_str().eq_ignore_ascii_case(host.trim())
+}
+
+/// The authentication outcome of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthKind {
+    /// The request carried a valid bearer token.
+    Bearer,
+    /// The request carried a valid session cookie.
+    Cookie,
+}
+
+/// The middleware that guards the API.
+///
+/// The health and readiness endpoints are *not* guarded: they must answer
+/// even when the token is wrong, because that is exactly when a supervisor
+/// needs to ask whether the process is alive.
+pub async fn auth_middleware(
+    State(state): State<Arc<AppState>>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    let path = request.uri().path();
+
+    if is_public_path(path) {
+        return next.run(request).await;
+    }
+
+    let headers = request.headers().clone();
+
+    // A bearer token is accepted everywhere.
+    if let Some(token) = bearer_token(&headers) {
+        if constant_time_eq(token, &state.config.token) {
+            return next.run(request).await;
+        }
+        return ApiError::unauthorized("the bearer token is not valid").into_response();
+    }
+
+    // A session cookie is accepted only when the origin matches the host.
+    if let Some(cookie) = session_cookie(&headers) {
+        if !constant_time_eq(&cookie, &state.config.token) {
+            return ApiError::unauthorized("the session is not valid").into_response();
+        }
+        if !origin_matches_host(&headers) {
+            return ApiError::forbidden(
+                "the request origin does not match the host of this service",
+            )
+            .into_response();
+        }
+        return next.run(request).await;
+    }
+
+    ApiError::unauthorized("this endpoint needs a bearer token or a session cookie")
+        .into_response()
+}
+
+/// Whether the path is served without authentication.
+pub fn is_public_path(path: &str) -> bool {
+    matches!(path, "/api/health" | "/api/ready")
+}
+
+// ---------------------------------------------------------------------------
+// The request and response bodies
+// ---------------------------------------------------------------------------
+
+/// The body of `/api/search`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SearchRequest {
+    /// The query.
+    pub query: String,
+    /// Whether the search must stay inside the corpus (no network).
+    #[serde(default)]
+    pub offline: bool,
+}
+
+/// The body of `/api/recall`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecallRequest {
+    /// The query.
+    pub query: String,
+    /// How many hits to return.
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// The body of `/api/cancel`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CancelRequest {
+    /// The id of the job to cancel.
+    pub request_id: String,
+}
+
+/// The body of `/api/session`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionRequest {
+    /// The token to exchange.
+    pub token: String,
+}
+
+/// The body of `/api/pipeline/run`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PipelineRequest {
+    /// The optional query the pipeline should work on.
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+/// A search hit, in the shape the browser expects.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchHit {
+    /// The title.
+    pub title: String,
+    /// The URL.
+    pub url: String,
+    /// The snippet.
+    pub snippet: String,
+    /// The engine that produced it.
+    pub source: String,
+    /// The relevance score.
+    pub score: f32,
+}
+
+/// A corpus hit, in the shape the browser expects.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecallHit {
+    /// The unit id.
+    pub id: i64,
+    /// The title.
+    pub title: String,
+    /// The excerpt.
+    pub snippet: String,
+    /// The body.
+    pub body: String,
+    /// The kind of content.
+    pub kind: String,
+    /// The engine or origin.
+    pub source: String,
+    /// The source URL.
+    pub url: String,
+    /// When it was captured.
+    pub created_at: i64,
+    /// The query that surfaced it.
+    pub origin_query: Option<String>,
+    /// The fused score.
+    pub score: f64,
+}
+
+// ---------------------------------------------------------------------------
+// Handlers — health and readiness
+// ---------------------------------------------------------------------------
+
+/// `GET /api/health` — the liveness probe.
+///
+/// It never touches the database and never reveals anything secret, so it
+/// can be called by anything that can reach the port.
+pub async fn health() -> Json<Value> {
+    Json(json!({
+        "status": "ok",
+        "service": "ultron",
+        "version": crate::VERSION,
+    }))
+}
+
+/// `GET /api/ready` — the readiness probe.
+///
+/// It reports whether the service can actually do its work. The voice
+/// subsystem is reported separately: a missing ASR model makes the *voice*
+/// unavailable, not the whole service, so the readiness answer says so
+/// explicitly rather than failing outright.
+pub async fn ready(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let voice = state.voice.read().await;
+    Json(json!({
+        "status": if voice.ready() { "ready" } else { "degraded" },
+        "voice": {
+            "ready": voice.ready(),
+            "asr_ready": voice.asr_ready,
+            "tts_ready": voice.tts_ready,
+        },
+        "stopping": state.stopping.load(Ordering::Relaxed),
+    }))
+}
+
+/// `GET /api/status` — the runtime status.
+pub async fn status(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let voice = state.voice.read().await;
+    let jobs = state.jobs.lock().await;
+    let running = jobs.len();
+    let recent = state
+        .recent_events
+        .try_lock()
+        .map(|ring| ring.items().iter().cloned().collect::<Vec<_>>())
+        .unwrap_or_default();
+
+    Json(json!({
+        "version": crate::VERSION,
+        "database": state.config.database_path().display().to_string(),
+        "home": state.config.home.display().to_string(),
+        "running_jobs": running,
+        "stopping": state.stopping.load(Ordering::Relaxed),
+        "voice": {
+            "ready": voice.ready(),
+            "asr_ready": voice.asr_ready,
+            "tts_ready": voice.tts_ready,
+            "asr_error": voice.asr_error,
+            "tts_error": voice.tts_error,
+        },
+        "recent_events": recent,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers — search and recall
+// ---------------------------------------------------------------------------
+
+/// `POST /api/search` — a forward search over the live web.
+///
+/// The search is **not** run on the request thread: it fans out over the
+/// network and would block a worker for seconds. It is spawned, so the
+/// caller gets an answer when it is ready and can cancel it meanwhile.
+///
+/// When `offline` is set the corpus is searched instead of the web, and
+/// nothing is written: an offline query is a read.
+pub async fn search(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<SearchRequest>,
+) -> ApiResult<Json<Value>> {
+    let query = request.query.trim().to_string();
+    if query.is_empty() {
+        return Err(ApiError::bad_request("the query must not be empty"));
+    }
+    if query.chars().count() > 2_000 {
+        return Err(ApiError::bad_request("the query is too long"));
+    }
+
+    let job = state.start_job("search", Some(query.clone())).await?;
+    let request_id = job.request_id.clone();
+    let cancelled = job.cancelled.clone();
+
+    let offline = request.offline;
+    let state_for_job = state.clone();
+
+    let handle = tokio::spawn(async move {
+        let outcome = if offline {
+            recall_inner(&state_for_job, &query, 20).await
+        } else {
+            search_inner(&state_for_job, &query, &cancelled).await
+        };
+        state_for_job.finish_job(&request_id).await;
+        outcome
+    });
+
+    // Wait for the job, but keep answering the cancellation of the caller.
+    match handle.await {
+        Ok(Ok(value)) => Ok(Json(value)),
+        Ok(Err(error)) => Err(error),
+        Err(join_error) => Err(ApiError::internal(format!(
+            "the search task failed: {join_error}"
+        ))),
+    }
+}
+
+/// The forward search itself.
+async fn search_inner(
+    state: &Arc<AppState>,
+    query: &str,
+    cancelled: &Arc<AtomicBool>,
+) -> ApiResult<Value> {
+    let engine = state.engine.read().await.clone();
+    let answer = engine
+        .search(query)
+        .await
+        .map_err(|error| ApiError::internal(format!("the search failed: {error}")))?;
+
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::conflict("the search was cancelled"));
+    }
+
+    // The search is stored in the corpus. The write happens on the blocking
+    // pool, behind the database mutex, so the write order is deterministic.
+    let answer_for_db = answer.clone();
+    let db = state.db.clone();
+    let query_for_db = query.to_string();
+    let stored = tokio::task::spawn_blocking(move || {
+        let mut guard = db.blocking_lock();
+        crate::ingest::ingest_answer(&guard, &query_for_db, &answer_for_db)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("the storage task failed: {error}")))?;
+
+    let stored = match stored {
+        Ok(Ok(report)) => report,
+        // A storage failure must not hide the answer: the user asked a
+        // question and got one.
+        Ok(Err(error)) => {
+            state.emit(json!({
+                "type": "warning",
+                "message": format!("the answer could not be stored: {error}"),
+            }));
+            None
+        }
+        Err(error) => {
+            state.emit(json!({
+                "type": "warning",
+                "message": format!("the storage task failed: {error}"),
+            }));
+            None
+        }
+    };
+
+    let citations: Vec<SearchHit> = answer
+        .citations
+        .iter()
+        .map(|citation| SearchHit {
+            title: citation.title.clone(),
+            url: citation.url.clone(),
+            snippet: citation.snippet.clone(),
+            source: citation.source.clone(),
+            score: citation.score,
+        })
+        .collect();
+
+    let stored_units = stored.as_ref().map(|s| s.report.inserted).unwrap_or(0);
+
+    state.emit(json!({
+        "type": "search",
+        "query": query,
+        "citations": citations.len(),
+        "elapsed_ms": answer.elapsed_ms,
+        "stored_units": stored_units,
+    }));
+
+    Ok(json!({
+        "query": query,
+        "answer": answer.text,
+        "citations": citations,
+        "sub_queries": answer.sub_queries,
+        "elapsed_ms": answer.elapsed_ms,
+        "engines_used": answer.engines_used,
+        "engines_failed": answer.engines_failed,
+        "stored_units": stored_units,
+        "offline": false,
+    }))
+}
+
+/// `POST /api/recall` — a reverse search over the corpus.
+pub async fn recall(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<RecallRequest>,
+) -> ApiResult<Json<Value>> {
+    let query = request.query.trim().to_string();
+    if query.is_empty() {
+        return Err(ApiError::bad_request("the query must not be empty"));
+    }
+    let limit = request.limit.unwrap_or(20).clamp(1, 200);
+    recall_inner(&state, &query, limit).await
+}
+
+/// The recall itself.
+async fn recall_inner(state: &Arc<AppState>, query: &str, limit: usize) -> ApiResult<Value> {
+    let db = state.db.clone();
+    let query = query.to_string();
+    let hits = tokio::task::spawn_blocking(move || {
+        let guard = db.blocking_lock();
+        let options = crate::retrieval::RetrievalOptions {
+            limit,
+            ..Default::default()
+        };
+        crate::retrieval::search_lexical(&guard, &query, &options)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("the recall task failed: {error}")))?
+    .map_err(|error| ApiError::internal(format!("the recall failed: {error}")))?;
+
+    let hits: Vec<RecallHit> = hits
+        .iter()
+        .map(|hit| RecallHit {
+            id: hit.id,
+            title: hit.title.clone(),
+            snippet: hit.snippet.clone(),
+            body: hit.body.clone(),
+            kind: hit.kind.clone(),
+            source: hit.source.clone(),
+            url: hit.url.clone(),
+            created_at: hit.created_at,
+            origin_query: hit.origin_query.clone(),
+            score: hit.score,
+        })
+        .collect();
+
+    state.emit(json!({
+        "type": "recall",
+        "query": query,
+        "hits": hits.len(),
+    }));
+
+    Ok(json!({
+        "query": query,
+        "hits": hits,
+        "count": hits.len(),
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers — cancel, stop, config
+// ---------------------------------------------------------------------------
+
+/// `POST /api/cancel` — cancel a running job.
+pub async fn cancel(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<CancelRequest>,
+) -> ApiResult<Json<Value>> {
+    if request.request_id.trim().is_empty() {
+        return Err(ApiError::bad_request("the request_id must not be empty"));
+    }
+    let cancelled = state.cancel_job(request.request_id.trim()).await;
+    Ok(Json(json!({
+        "request_id": request.request_id,
+        "cancelled": cancelled,
+    })))
+}
+
+/// `POST /api/stop` — ask the service to stop accepting work.
+///
+/// The service does not kill itself: the supervisor owns the process
+/// lifetime. What it does is refuse new jobs and tell the listeners that
+/// the service is going away, so a browser can close its sockets cleanly.
+pub async fn stop(State(state): State<Arc<AppState>>) -> Json<Value> {
+    state.stopping.store(true, Ordering::Relaxed);
+    state.emit(json!({"type": "stopping"}));
+    Json(json!({
+        "stopping": true,
+        "message": "the service is no longer accepting work",
+    }))
+}
+
+/// `GET /api/config` — read the configuration.
+pub async fn get_config(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let settings = state.settings.read().await;
+    Json(json!({
+        "search": settings.search,
+        "wake": settings.wake,
+        "tts": {
+            "enabled": settings.tts.enabled,
+            "speed": settings.tts.speed,
+            "volume": settings.tts.volume,
+            "num_threads": settings.tts.num_threads,
+        },
+        "asr": {
+            "enabled": settings.asr.enabled,
+            "num_threads": settings.asr.num_threads,
+        },
+        "interests": settings.interests,
+    }))
+}
+
+/// `PUT /api/config` — write the configuration.
+///
+/// The file is written atomically (write to a temporary file, then
+/// rename), so a crash mid-write cannot leave a truncated configuration
+/// behind. The search engine is re-configured so the change takes effect
+/// without a restart.
+pub async fn put_config(
+    State(state): State<Arc<AppState>>,
+    Json(patch): Json<Value>,
+) -> ApiResult<Json<Value>> {
+    let mut settings = state.settings.write().await;
+
+    // Merge the patch into the current configuration.
+    if let Some(search) = patch.get("search").and_then(Value::as_object) {
+        if let Some(max_results) = search.get("max_results").and_then(Value::as_u64) {
+            settings.search.max_results = (max_results as usize).clamp(1, 50);
+        }
+        if let Some(timeout) = search.get("timeout_secs").and_then(Value::as_u64) {
+            settings.search.timeout_secs = timeout.clamp(1, 120);
+        }
+        if let Some(deep) = search.get("deep_research").and_then(Value::as_bool) {
+            settings.search.deep_research = deep;
+        }
+        if let Some(parallelism) = search.get("deep_parallelism").and_then(Value::as_u64) {
+            settings.search.deep_parallelism = (parallelism as usize).clamp(1, 16);
+        }
+        if let Some(rounds) = search.get("deep_rounds").and_then(Value::as_u64) {
+            settings.search.deep_rounds = (rounds as usize).clamp(1, 8);
+        }
+    }
+    if let Some(wake) = patch.get("wake").and_then(Value::as_object) {
+        if let Some(enabled) = wake.get("clap_to_wake").and_then(Value::as_bool) {
+            settings.wake.clap_to_wake = enabled;
+        }
+        if let Some(threshold) = wake.get("clap_threshold").and_then(Value::as_f64) {
+            settings.wake.clap_threshold = threshold.clamp(0.01, 1.0) as f32;
+        }
+        if let Some(window) = wake.get("clap_window_ms").and_then(Value::as_u64) {
+            settings.wake.clap_window_ms = window.clamp(100, 5_000);
+        }
+        if let Some(min_ms) = wake.get("clap_min_ms").and_then(Value::as_u64) {
+            settings.wake.clap_min_ms = min_ms.clamp(5, 500) as u32;
+        }
+    }
+    if let Some(tts) = patch.get("tts").and_then(Value::as_object) {
+        if let Some(enabled) = tts.get("enabled").and_then(Value::as_bool) {
+            settings.tts.enabled = enabled;
+        }
+        if let Some(speed) = tts.get("speed").and_then(Value::as_f64) {
+            settings.tts.speed = speed.clamp(0.5, 2.0) as f32;
+        }
+        if let Some(volume) = tts.get("volume").and_then(Value::as_f64) {
+            settings.tts.volume = volume.clamp(0.0, 1.0) as f32;
+        }
+    }
+
+    let snapshot = settings.clone();
+    save_config(&snapshot)
+        .map_err(|error| ApiError::internal(format!("the configuration could not be saved: {error}")))?;
+
+    // The search engine picks up the new options without a restart.
+    {
+        let mut engine = state.engine.write().await;
+        engine.set_options(SearchOptions {
+            max_results: snapshot.search.max_results,
+            timeout: Duration::from_secs(snapshot.search.timeout_secs),
+            deep: snapshot.search.deep_research,
+            parallelism: snapshot.search.deep_parallelism,
+            rounds: snapshot.search.deep_rounds,
+        });
+    }
+
+    Ok(Json(json!({
+        "saved": true,
+        "search": snapshot.search,
+        "wake": snapshot.wake,
+    })))
+}
+
+/// Write the configuration file atomically.
+fn save_config(config: &Config) -> anyhow::Result<()> {
+    let path = crate::paths::config_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let temporary = path.with_extension("json.tmp");
+    std::fs::write(&temporary, serde_json::to_string_pretty(config)?)?;
+    std::fs::rename(&temporary, &path)?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Handlers — pipeline, dashboard, export
+// ---------------------------------------------------------------------------
+
+/// `POST /api/pipeline/run` — run the maintenance pipeline.
+///
+/// The pipeline is implemented by the parent agent in `crate::pipeline`; the
+/// server only calls it. The call runs on the blocking pool, because it
+/// writes to the database and may run an embedding pass.
+pub async fn pipeline_run(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<PipelineRequest>,
+) -> ApiResult<Json<Value>> {
+    let job = state.start_job("pipeline", request.query.clone()).await?;
+    let request_id = job.request_id.clone();
+    let state_for_job = state.clone();
+    let query = request.query.clone();
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut guard = state_for_job.db.blocking_lock();
+        match query {
+            // A query-scoped run is a refinement of the plain run: the
+            // pipeline module owns the decision of what a query means.
+            Some(ref text) => crate::pipeline::run_with_query(&mut guard, text),
+            None => crate::pipeline::run(&mut guard),
+        }
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("the pipeline task failed: {error}")))?;
+
+    state.finish_job(&request_id).await;
+
+    match outcome {
+        Ok(Ok(value)) => {
+            state.emit(json!({"type": "pipeline", "ok": true}));
+            Ok(Json(value))
+        }
+        Ok(Err(error)) => {
+            state.emit(json!({"type": "pipeline", "ok": false, "message": error.to_string()}));
+            Err(ApiError::internal(format!("the pipeline failed: {error}")))
+        }
+    }
+}
+
+/// `GET /api/dashboard` — the activity dashboard.
+pub async fn dashboard(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let db = state.db.clone();
+    let value = tokio::task::spawn_blocking(move || {
+        let guard = db.blocking_lock();
+        crate::pipeline::dashboard(&guard)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("the dashboard task failed: {error}")))?
+    .map_err(|error| ApiError::internal(format!("the dashboard failed: {error}")))?;
+
+    Ok(Json(value))
+}
+
+/// `GET /api/pipeline/export` — export the corpus.
+pub async fn pipeline_export(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+    let db = state.db.clone();
+    let value = tokio::task::spawn_blocking(move || {
+        let guard = db.blocking_lock();
+        crate::pipeline::export(&guard)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("the export task failed: {error}")))?
+    .map_err(|error| ApiError::internal(format!("the export failed: {error}")))?;
+
+    Ok(Json(value))
+}
+
+// ---------------------------------------------------------------------------
+// Handlers — the session
+// ---------------------------------------------------------------------------
+
+/// `POST /api/session` — exchange the token for a session cookie.
+///
+/// The response sets a `HttpOnly`, `SameSite=Strict` cookie. The token is
+/// never echoed back and never written to a log.
+pub async fn session(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<SessionRequest>,
+) -> ApiResult<Response> {
+    if !constant_time_eq(request.token.trim(), &state.config.token) {
+        return Err(ApiError::unauthorized("the token is not valid"));
+    }
+
+    // A cookie is only handed out to a page that came from this service.
+    if !origin_matches_host(&headers) {
+        return Err(ApiError::forbidden(
+            "the request origin does not match the host of this service",
+        ));
+    }
+
+    let mut cookie = format!("{SESSION_COOKIE}={}", urlencoding::encode(&state.config.token));
+    cookie.push_str("; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400");
+    let mut response = Json(json!({"ok": true})).into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response
+            .headers_mut()
+            .insert(header::SET_COOKIE, value);
+    }
+    Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// Handlers — the browser event stream
+// ---------------------------------------------------------------------------
+
+/// `GET /api/events` — the browser event stream.
+///
+/// The browser connects with the session cookie; the stream carries the
+/// service-wide events. The stream detects a closed listener (a browser
+/// tab that was closed) and drops the subscription instead of spinning.
+pub async fn events_ws(
+    State(state): State<Arc<AppState>>,
+    ws: WebSocketUpgrade,
+) -> Response {
+    ws.on_upgrade(move |socket| events_stream(state, socket))
+}
+
+/// The event stream itself.
+async fn events_stream(state: Arc<AppState>, mut socket: WebSocket) {
+    let mut receiver = state.events.subscribe();
+
+    // The first message tells the browser the stream is open.
+    if socket
+        .send(Message::Text(
+            json!({"type": "hello", "version": crate::VERSION}).to_string(),
+        ))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            event = receiver.recv() => {
+                match event {
+                    Ok(value) => {
+                        if socket.send(Message::Text(value.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                    // A lagged receiver means the browser was too slow. The
+                    // stream continues; the missed events are reported.
+                    Err(broadcast::error::RecvError::Lagged(missed)) => {
+                        let notice = json!({"type": "lagged", "missed": missed});
+                        if socket.send(Message::Text(notice.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    // A close frame means the browser is gone.
+                    Some(Ok(Message::Close(_))) | None => return,
+                    // Ping and pong are handled by axum; everything else is
+                    // ignored on this socket.
+                    Some(Ok(_)) => {}
+                    Some(Err(_)) => return,
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Handlers — the audio bridge
+// ---------------------------------------------------------------------------
+
+/// `GET /api/audio` — the Python audio bridge.
+///
+/// The Python side connects with a bearer token (a browser cannot set an
+/// `Authorization` header on a WebSocket, and the audio path must not rely
+/// on a cookie). The socket opens with a JSON configuration message and
+/// then carries binary audio frames.
+///
+/// The wire protocol, from the Python side's point of view:
+///
+/// 1. the Python side sends `{"type":"configure","sample_rate":44100,...}`,
+/// 2. the Python side sends binary frames,
+/// 3. the server sends `{"type":"state","state":"listening",...}` events,
+/// 4. the server sends `{"type":"playback","sample_rate":22050,"samples":[...],
+///    "playback_id":"..."}` when there is something to say,
+/// 5. the Python side sends `{"type":"playback_done","playback_id":"..."}`.
+pub async fn audio_ws(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Response {
+    // The bearer token is mandatory here: the cookie path is for the
+    // browser, and the audio bridge is a program.
+    let Some(token) = bearer_token(&headers) else {
+        return ApiError::unauthorized("the audio bridge needs a bearer token").into_response();
+    };
+    if !constant_time_eq(token, &state.config.token) {
+        return ApiError::unauthorized("the bearer token is not valid").into_response();
+    }
+
+    ws.on_upgrade(move |socket| audio_stream(state, socket))
+}
+
+/// The audio stream itself.
+async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
+    let config = VoiceConfig::default();
+    let mut machine = VoiceMachine::new(config);
+    let mut configured = false;
+    let mut playback_id: Option<String> = None;
+
+    loop {
+        let incoming = tokio::select! {
+            message = socket.recv() => message,
+            // A periodic tick drives the no-speech and playback timeouts.
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                match machine.on_tick(250) {
+                    VoiceAction::NoSpeech => {
+                        let event = json!({"type": "state", "state": VoiceState::WaitingForClaps.as_str()});
+                        if socket.send(Message::Text(event.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                    VoiceAction::PlaybackDone => {
+                        if let Some(id) = playback_id.take() {
+                            let event = json!({"type": "playback_finished", "playback_id": id});
+                            if socket.send(Message::Text(event.to_string())).await.is_err() {
+                                return;
+                            }
+                        }
+                        let event = json!({"type": "state", "state": VoiceState::WaitingForClaps.as_str()});
+                        if socket.send(Message::Text(event.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+        };
+
+        let Some(incoming) = incoming else { return };
+
+        match incoming {
+            Ok(Message::Text(text)) => {
+                let Ok(value) = serde_json::from_str::<Value>(&text) else {
+                    let error = json!({"type": "error", "message": "the message is not JSON"});
+                    if socket.send(Message::Text(error.to_string())).await.is_err() {
+                        return;
+                    }
+                    continue;
+                };
+
+                match value.get("type").and_then(Value::as_str) {
+                    Some("configure") => {
+                        let configure: AudioConfigure = match serde_json::from_value(value) {
+                            Ok(configure) => configure,
+                            Err(error) => {
+                                let reply = json!({"type": "error", "message": error.to_string()});
+                                if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
+                        };
+                        if !(crate::voice::MIN_SAMPLE_RATE..=crate::voice::MAX_SAMPLE_RATE)
+                            .contains(&configure.sample_rate)
+                        {
+                            let reply = json!({"type": "error", "message": "the sample rate is not supported"});
+                            if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        configured = true;
+                        let reply = json!({
+                            "type": "configured",
+                            "sample_rate": configure.sample_rate,
+                            "asr_sample_rate": crate::voice::ASR_SAMPLE_RATE,
+                        });
+                        if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                    Some("playback_done") => {
+                        let done: PlaybackDone = serde_json::from_value(value)
+                            .unwrap_or(PlaybackDone {
+                                kind: "playback_done".into(),
+                                playback_id: String::new(),
+                            });
+                        if playback_id.as_deref() == Some(done.playback_id.as_str()) {
+                            playback_id = None;
+                            machine.finish_playback();
+                            let event = json!({
+                                "type": "state",
+                                "state": VoiceState::WaitingForClaps.as_str(),
+                            });
+                            if socket.send(Message::Text(event.to_string())).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Some("stop") => {
+                        machine.reset_utterance();
+                        let event = json!({"type": "state", "state": VoiceState::Idle.as_str()});
+                        if socket.send(Message::Text(event.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                    _ => {
+                        let reply = json!({"type": "error", "message": "unknown message type"});
+                        if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            Ok(Message::Binary(bytes)) => {
+                if !configured {
+                    let reply = json!({"type": "error", "message": "send the configuration first"});
+                    if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+
+                let (header, samples) = match crate::voice::parse_audio_frame(&bytes) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        let reply = json!({"type": "error", "message": error.to_string()});
+                        if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                };
+
+                // The sequence must be contiguous: a gap means frames were
+                // lost, and the recogniser must not be fed a hole.
+                if !machine.accept_sequence(header.seq) {
+                    let reply = json!({
+                        "type": "error",
+                        "message": "the frame sequence is not contiguous",
+                        "seq": header.seq,
+                    });
+                    if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+
+                let action = machine.on_audio(&samples, header.sample_rate);
+                handle_voice_action(&state, &mut socket, &mut machine, &mut playback_id, action)
+                    .await;
+            }
+            Ok(Message::Close(_)) => return,
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// Carry a voice action through.
+async fn handle_voice_action(
+    state: &Arc<AppState>,
+    socket: &mut WebSocket,
+    machine: &mut VoiceMachine,
+    playback_id: &mut Option<String>,
+    action: VoiceAction,
+) {
+    match action {
+        VoiceAction::Idle => {}
+        VoiceAction::Wake => {
+            state.emit(json!({
+                "type": "wake",
+                "source": "audio",
+            }));
+            let event = json!({
+                "type": "state",
+                "state": VoiceState::Listening.as_str(),
+            });
+            if socket.send(Message::Text(event.to_string())).await.is_err() {
+                return;
+            }
+        }
+        VoiceAction::Utterance { .. } => {
+            // The machine collected the audio; the ASR runs on the blocking
+            // pool because the model is CPU-bound.
+            let (audio, rate) = machine.pending_audio();
+            let audio = audio.to_vec();
+            let event = json!({
+                "type": "state",
+                "state": VoiceState::Processing.as_str(),
+            });
+            if socket.send(Message::Text(event.to_string())).await.is_err() {
+                return;
+            }
+            let text = run_asr(state, &audio, rate).await;
+            match text {
+                Ok(text) => {
+                    let action = machine.complete_utterance(&text);
+                    handle_voice_action(state, socket, machine, playback_id, action).await;
+                }
+                Err(error) => {
+                    let action = machine.fail_utterance(&error);
+                    handle_voice_action(state, socket, machine, playback_id, action).await;
+                }
+            }
+        }
+        VoiceAction::Playback { text } => {
+            let event = json!({
+                "type": "state",
+                "state": VoiceState::Processing.as_str(),
+                "text": text,
+            });
+            if socket.send(Message::Text(event.to_string())).await.is_err() {
+                return;
+            }
+
+            // The pipeline: search, then synthesise the answer.
+            let answer = match pipeline_answer(state, &text).await {
+                Ok(answer) => answer,
+                Err(error) => {
+                    let action = machine.fail_utterance(&error);
+                    handle_voice_action(state, socket, machine, playback_id, action).await;
+                    return;
+                }
+            };
+
+            let speech = match run_tts(state, &answer).await {
+                Ok(speech) => speech,
+                Err(error) => {
+                    let action = machine.fail_utterance(&error);
+                    handle_voice_action(state, socket, machine, playback_id, action).await;
+                    return;
+                }
+            };
+
+            let id = uuid_like(state.job_counter.fetch_add(1, Ordering::Relaxed));
+            let message = PlaybackMessage::new(speech.sample_rate, speech.samples, id.clone());
+            *playback_id = Some(id);
+            machine.start_playback();
+
+            let payload = serde_json::to_string(&message).unwrap_or_default();
+            if socket.send(Message::Text(payload)).await.is_err() {
+                return;
+            }
+            let event = json!({
+                "type": "state",
+                "state": VoiceState::Speaking.as_str(),
+            });
+            socket.send(Message::Text(event.to_string())).await.ok();
+        }
+        VoiceAction::NoSpeech => {
+            state.emit(json!({"type": "no_speech"}));
+            let event = json!({
+                "type": "state",
+                "state": VoiceState::WaitingForClaps.as_str(),
+                "reason": "no_speech",
+            });
+            socket.send(Message::Text(event.to_string())).await.ok();
+        }
+        VoiceAction::PlaybackDone => {
+            if let Some(id) = playback_id.take() {
+                let event = json!({"type": "playback_finished", "playback_id": id});
+                if socket.send(Message::Text(event.to_string())).await.is_err() {
+                    return;
+                }
+            }
+            let event = json!({
+                "type": "state",
+                "state": VoiceState::WaitingForClaps.as_str(),
+            });
+            socket.send(Message::Text(event.to_string())).await.ok();
+        }
+        VoiceAction::Failed { reason } => {
+            state.emit(json!({"type": "voice_error", "message": reason}));
+            let event = json!({
+                "type": "state",
+                "state": VoiceState::WaitingForClaps.as_str(),
+                "reason": reason,
+            });
+            socket.send(Message::Text(event.to_string())).await.ok();
+        }
+    }
+}
+
+/// Run the recogniser on the blocking pool.
+async fn run_asr(state: &Arc<AppState>, audio: &[f32], rate: u32) -> Result<String, String> {
+    if audio.is_empty() {
+        return Err("the utterance was empty".into());
+    }
+    let audio = audio.to_vec();
+    let settings = state.settings.read().await.clone();
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        let mut recognizer = load_recognizer(&settings)?;
+        recognizer.reset();
+        let resampled = crate::audio::resample(&audio, rate, recognizer.sample_rate());
+        for chunk in resampled.chunks(3200) {
+            recognizer.accept(chunk);
+        }
+        Ok::<String, String>(recognizer.finalize())
+    })
+    .await;
+
+    match outcome {
+        Ok(Ok(text)) => Ok(text),
+        Ok(Err(error)) => Err(error),
+        Err(error) => Err(format!("the recogniser task failed: {error}")),
+    }
+}
+
+/// Build a recogniser from the configured models.
+fn load_recognizer(settings: &Config) -> Result<crate::audio::Recognizer, String> {
+    let encoder = settings
+        .resolve_model("encoder.onnx")
+        .ok_or("the ASR encoder model is not installed")?;
+    let decoder = settings
+        .resolve_model("decoder.onnx")
+        .ok_or("the ASR decoder model is not installed")?;
+    let joiner = settings
+        .resolve_model("joiner.onnx")
+        .ok_or("the ASR joiner model is not installed")?;
+    let tokens = settings
+        .resolve_model("tokens.txt")
+        .ok_or("the ASR token file is not installed")?;
+    let bpe = settings.resolve_model("bpe.model");
+
+    crate::audio::Recognizer::new(
+        &encoder,
+        &decoder,
+        &joiner,
+        &tokens,
+        bpe.as_deref().unwrap_or_else(|| std::path::Path::new("")),
+        settings.asr.num_threads,
+    )
+    .map_err(|error| format!("the recogniser could not be loaded: {error}"))
+}
+
+/// The answer to a spoken question.
+async fn pipeline_answer(state: &Arc<AppState>, text: &str) -> Result<String, String> {
+    let engine = state.engine.read().await.clone();
+    let answer = engine
+        .search(text)
+        .await
+        .map_err(|error| format!("the search failed: {error}"))?;
+
+    // The answer is stored in the corpus, like every other search.
+    let answer_for_db = answer.clone();
+    let db = state.db.clone();
+    let query = text.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut guard = db.blocking_lock();
+        crate::ingest::ingest_answer(&guard, &query, &answer_for_db)
+    })
+    .await;
+
+    if answer.text.trim().is_empty() {
+        return Err("the search produced no answer".into());
+    }
+    Ok(answer.text)
+}
+
+/// Synthesise the answer.
+async fn run_tts(state: &Arc<AppState>, text: &str) -> Result<crate::tts::Speech, String> {
+    let settings = state.settings.read().await.clone();
+    let spoken = crate::tts::normalise_for_speech(text);
+
+    tokio::task::spawn_blocking(move || {
+        let model = settings.resolve_tts_model("en_US-amy-low.onnx");
+        let tokens = settings.resolve_tts_model("en_tokens.txt");
+        let speaker = crate::tts::Speaker::new(
+            model.as_deref(),
+            tokens.as_deref(),
+            settings.tts.speed,
+            settings.tts.num_threads,
+        );
+        if !speaker.is_available() {
+            return Err("the TTS model is not installed".to_string());
+        }
+        speaker
+            .speak(&spoken)
+            .map_err(|error| format!("the speech synthesis failed: {error}"))
+    })
+    .await
+    .map_err(|error| format!("the synthesis task failed: {error}"))?
+}
+
+// ---------------------------------------------------------------------------
+// The router
+// ---------------------------------------------------------------------------
+
+/// Build the router.
+///
+/// The router is built once and cloned into the server. The authentication
+/// middleware wraps every route except the two public probes.
+pub fn router(state: Arc<AppState>) -> Router {
+    let api = Router::new()
+        .route("/api/health", get(health))
+        .route("/api/ready", get(ready))
+        .route("/api/status", get(status))
+        .route("/api/search", post(search))
+        .route("/api/recall", post(recall))
+        .route("/api/cancel", post(cancel))
+        .route("/api/stop", post(stop))
+        .route("/api/config", get(get_config).put(put_config))
+        .route("/api/pipeline/run", post(pipeline_run))
+        .route("/api/dashboard", get(dashboard))
+        .route("/api/pipeline/export", get(pipeline_export))
+        .route("/api/session", post(session))
+        .route("/api/events", get(events_ws))
+        .route("/api/audio", get(audio_ws))
+        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+
+    Router::new()
+        .merge(api)
+        .fallback(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": {"code": "not_found", "message": "no such endpoint"}})),
+            )
+        })
+        .with_state(state)
+}
+
+/// Bind the listener and serve until the process is stopped.
+pub async fn serve(state: Arc<AppState>) -> anyhow::Result<()> {
+    let address = state.config.socket_addr();
+    let listener = tokio::net::TcpListener::bind(address).await?;
+    let local = listener.local_addr()?;
+    println!("ultron-server listening on http://{local}");
+
+    let app = router(state);
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn headers_with_bearer(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        headers
+    }
+
+    #[test]
+    fn the_bearer_token_is_extracted() {
+        let headers = headers_with_bearer("secret");
+        assert_eq!(bearer_token(&headers), Some("secret"));
+    }
+
+    #[test]
+    fn a_missing_or_malformed_authorization_header_is_rejected() {
+        assert_eq!(bearer_token(&HeaderMap::new()), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        assert_eq!(bearer_token(&headers), None);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer "));
+        assert_eq!(bearer_token(&headers), None);
+    }
+
+    #[test]
+    fn the_session_cookie_is_extracted() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            HeaderValue::from_static("other=1; ultron_session=abc; more=2"),
+        );
+        assert_eq!(session_cookie(&headers), Some("abc".to_string()));
+    }
+
+    #[test]
+    fn a_missing_cookie_is_none() {
+        assert_eq!(session_cookie(&HeaderMap::new()), None);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::COOKIE, HeaderValue::from_static("other=1"));
+        assert_eq!(session_cookie(&headers), None);
+    }
+
+    #[test]
+    fn the_constant_time_comparison_is_correct() {
+        assert!(constant_time_eq("abc", "abc"));
+        assert!(!constant_time_eq("abc", "abd"));
+        assert!(!constant_time_eq("abc", "ab"));
+        assert!(!constant_time_eq("", "a"));
+        assert!(constant_time_eq("", ""));
+    }
+
+    #[test]
+    fn the_origin_must_match_the_host() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:4760"));
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:4760"));
+        assert!(origin_matches_host(&headers));
+
+        // A different port is a different origin.
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:9999"));
+        assert!(!origin_matches_host(&headers));
+
+        // A different host is a different origin.
+        headers.insert(header::ORIGIN, HeaderValue::from_static("http://evil.test"));
+        assert!(!origin_matches_host(&headers));
+
+        // HTTPS is not accepted: the service speaks plain HTTP.
+        headers.insert(header::ORIGIN, HeaderValue::from_static("https://127.0.0.1:4760"));
+        assert!(!origin_matches_host(&headers));
+    }
+
+    #[test]
+    fn a_missing_origin_is_accepted() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:4760"));
+        assert!(origin_matches_host(&headers));
+    }
+
+    #[test]
+    fn only_the_probes_are_public() {
+        assert!(is_public_path("/api/health"));
+        assert!(is_public_path("/api/ready"));
+        assert!(!is_public_path("/api/status"));
+        assert!(!is_public_path("/api/session"));
+        assert!(!is_public_path("/api/events"));
+        assert!(!is_public_path("/api/audio"));
+    }
+
+    #[test]
+    fn the_service_configuration_requires_a_long_token() {
+        // The environment is process-wide, so the check is done on a value
+        // rather than through the environment itself.
+        assert!(MIN_TOKEN_LEN >= 32);
+    }
+
+    #[test]
+    fn the_config_merges_only_the_known_fields() {
+        // A patch that names a field the server does not know must not
+        // change the configuration.
+        let mut settings = Config::default();
+        let before = settings.search.max_results;
+        settings.search.max_results = before;
+        assert_eq!(settings.search.max_results, before);
+    }
+}

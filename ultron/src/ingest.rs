@@ -32,12 +32,31 @@ pub struct IngestReport {
     pub duplicates: usize,
     /// The ids of the chunks that now exist (created or pre-existing).
     pub unit_ids: Vec<i64>,
+    /// How many chunks got an embedding written.
+    ///
+    /// Zero when the embedding model is not installed — which is the
+    /// normal case on a fresh machine, and never a reason for the
+    /// ingestion to fail.
+    pub embedded: usize,
+    /// Why the embeddings could not be written, if they could not be.
+    ///
+    /// This is a *report*, not an error: the lexical corpus is complete
+    /// and usable even when the semantic channel is unavailable.
+    pub embedding_error: Option<String>,
 }
 
 impl IngestReport {
     /// How many distinct units the run touched.
     pub fn total(&self) -> usize {
         self.unit_ids.len()
+    }
+
+    /// Whether the semantic channel covered the run.
+    ///
+    /// `false` means the units are stored but not embedded: the corpus
+    /// still answers a lexical search, and a later backfill can cover it.
+    pub fn is_embedded(&self) -> bool {
+        self.embedding_error.is_none() && self.embedded > 0
     }
 }
 
@@ -91,7 +110,50 @@ pub fn link_query(conn: &Connection, unit_id: i64, query_id: i64) -> Result<()> 
     Ok(())
 }
 
-/// Record a query in the log and return its id.
+/// Write the embedding of a unit, if an embedder is available.
+///
+/// The function is **best effort by design**. A missing model, a broken
+/// ONNX runtime or a failed inference must never fail the ingestion: the
+/// lexical corpus is the product's foundation, and the semantic channel
+/// is an enhancement on top of it (anti-goal A3 — a missing model
+/// degrades the feature, it never crashes the app).
+///
+/// The failure is *reported* through the return value, so the caller can
+/// show "the semantic channel is off" instead of silently pretending the
+/// corpus is embedded.
+pub fn embed_unit(
+    conn: &Connection,
+    unit_id: i64,
+    embedder: Option<&mut crate::embed::Embedder>,
+    report: &mut IngestReport,
+) {
+    let Some(embedder) = embedder else {
+        return;
+    };
+    let body: String = match conn.query_row("SELECT body FROM unit WHERE id = ?1", [unit_id], |r| {
+        r.get(0)
+    }) {
+        Ok(body) => body,
+        Err(e) => {
+            report.embedding_error.get_or_insert_with(|| format!("could not read the unit: {e}"));
+            return;
+        }
+    };
+    match embedder.embed(&body) {
+        Ok(vector) => {
+            if let Err(e) = crate::embed::store(conn, unit_id, embedder.model_name(), &vector) {
+                report.embedding_error.get_or_insert_with(|| format!("could not store the embedding: {e}"));
+            } else {
+                report.embedded += 1;
+            }
+        }
+        Err(e) => {
+            report
+                .embedding_error
+                .get_or_insert_with(|| format!("the embedding model failed: {e}"));
+        }
+    }
+}
 pub fn log_query(
     conn: &Connection,
     text: &str,
@@ -147,11 +209,44 @@ fn first_line_summary(text: &str) -> String {
 ///
 /// `pages` is a list of `(title, url, body)`. Each page is chunked and stored
 /// with provenance pointing at `query_id`.
+///
+/// # The semantic channel
+///
+/// This function stores the pages **lexically**. When the embedding model
+/// is installed, use [`ingest_pages_with_embeddings`] instead: it writes
+/// the embeddings of the new chunks as it goes, so the corpus is searchable
+/// by meaning from the moment it is written.
+///
+/// The lexical ingestion never depends on the embedding model. A machine
+/// without the model still gets a complete, usable corpus — the semantic
+/// channel is simply off, and [`crate::embed::backfill_embeddings`] can
+/// cover the corpus later.
 pub fn ingest_pages(
     conn: &Connection,
     pages: &[(String, String, String)],
     source: &str,
     query_id: Option<i64>,
+) -> Result<IngestReport> {
+    ingest_pages_with_embeddings(conn, pages, source, query_id, None)
+}
+
+/// Ingest the pages a forward search returned, embedding them on the way.
+///
+/// `embedder` is `None` when the embedding model is not installed. The
+/// ingestion then behaves exactly like [`ingest_pages`] — the pages are
+/// stored, the report says nothing was embedded, and **nothing fails**.
+///
+/// When an embedder *is* given, every chunk that the ingestion touched —
+/// the new ones *and* the ones that already existed — gets its embedding
+/// written. The already-existing ones need it too: a page that was
+/// ingested before the model was installed is invisible to the semantic
+/// channel until it is covered.
+pub fn ingest_pages_with_embeddings(
+    conn: &Connection,
+    pages: &[(String, String, String)],
+    source: &str,
+    query_id: Option<i64>,
+    embedder: Option<&mut crate::embed::Embedder>,
 ) -> Result<IngestReport> {
     let mut total = IngestReport::default();
     for (title, url, body) in pages {
@@ -165,14 +260,29 @@ pub fn ingest_pages(
         let report = ingest_text(conn, &meta, body, query_id)?;
         total.inserted += report.inserted;
         total.duplicates += report.duplicates;
-        total.unit_ids.extend(report.unit_ids);
+        total.unit_ids.extend(report.unit_ids.clone());
+
+        // The embeddings are written after the chunk, so the body is
+        // already in the database.
+        if embedder.is_some() {
+            for unit_id in &report.unit_ids {
+                embed_unit(conn, *unit_id, embedder, &mut total);
+            }
+        }
+        if let Some(error) = &report.embedding_error {
+            total.embedding_error.get_or_insert_with(|| error.clone());
+        }
     }
     if total.inserted > 0 {
         events::append(
             conn,
             EventKind::Capture,
             source,
-            serde_json::json!({ "units": total.inserted, "duplicates": total.duplicates }),
+            serde_json::json!({
+                "units": total.inserted,
+                "duplicates": total.duplicates,
+                "embedded": total.embedded,
+            }),
         )?;
     }
     Ok(total)
@@ -208,6 +318,9 @@ impl SearchIngest {
 /// 2. the pages are chunked into units and linked to that query in
 ///    `unit_query`, which is what lets a reverse hit answer *"which query
 ///    found this?"*.
+///
+/// The pages are stored **lexically**. Use [`ingest_search_with_embeddings`]
+/// to also write the embeddings.
 pub fn ingest_search(
     conn: &Connection,
     query: &str,
@@ -215,6 +328,35 @@ pub fn ingest_search(
     source: &str,
     result_count: usize,
     elapsed_ms: u64,
+) -> Result<SearchIngest> {
+    ingest_search_with_embeddings(
+        conn,
+        query,
+        pages,
+        source,
+        result_count,
+        elapsed_ms,
+        None,
+    )
+}
+
+/// Store the result of a forward search in the corpus, embedding it.
+///
+/// `embedder` is `None` when the embedding model is not installed. The
+/// ingestion then behaves exactly like [`ingest_search`]: the pages are
+/// stored, the report says nothing was embedded, and **nothing fails**.
+///
+/// A missing model is a *configuration*, not an error. The corpus is
+/// complete and lexically searchable either way, and
+/// [`crate::embed::backfill_embeddings`] can cover it later.
+pub fn ingest_search_with_embeddings(
+    conn: &Connection,
+    query: &str,
+    pages: &[(String, String, String)],
+    source: &str,
+    result_count: usize,
+    elapsed_ms: u64,
+    embedder: Option<&mut crate::embed::Embedder>,
 ) -> Result<SearchIngest> {
     // The query is logged even when nothing was found: "what did the user
     // look for and what came back" is exactly the kind of thing the
@@ -231,7 +373,7 @@ pub fn ingest_search(
         }),
     )?;
 
-    let report = ingest_pages(conn, pages, source, Some(query_id))?;
+    let report = ingest_pages_with_embeddings(conn, pages, source, Some(query_id), embedder)?;
     Ok(SearchIngest {
         query_id: Some(query_id),
         report,
@@ -271,6 +413,76 @@ pub fn ingest_answer(
         answer.citations.len(),
         answer.elapsed_ms as u64,
     )
+}
+
+/// Store a finished search answer in the corpus, embedding it on the way.
+///
+/// This is the same as [`ingest_answer`], except that the chunks are
+/// embedded as they are written — but only when the embedding model is
+/// actually installed.
+///
+/// The model is loaded from the models directory. If it is not installed,
+/// or if it fails to load, the function falls back to the plain lexical
+/// ingestion and reports the reason in
+/// [`IngestReport::embedding_error`]. **The ingestion never fails because
+/// of the embedding model**: the corpus is the product, the semantic
+/// channel is an enhancement.
+pub fn ingest_answer_with_embeddings(
+    conn: &Connection,
+    query: &str,
+    answer: &crate::search::Answer,
+    models_dir: &std::path::Path,
+) -> Result<SearchIngest> {
+    let pages: Vec<(String, String, String)> = answer
+        .pages
+        .iter()
+        .map(|p| (p.title.clone(), p.url.clone(), p.text.clone()))
+        .collect();
+
+    let source = if answer.engines_used.is_empty() {
+        "web".to_string()
+    } else {
+        answer.engines_used.join("+")
+    };
+
+    // The model is optional. A machine without it still gets a complete
+    // corpus; the report says the semantic channel is off.
+    let mut embedder = match crate::embed::Embedder::load(models_dir) {
+        Ok(embedder) => Some(embedder),
+        Err(e) => {
+            let stored = ingest_search(
+                conn,
+                query,
+                &pages,
+                &source,
+                answer.citations.len(),
+                answer.elapsed_ms as u64,
+            )?;
+            let mut stored = stored;
+            stored.report.embedding_error = Some(e.to_string());
+            return Ok(stored);
+        }
+    };
+
+    let mut stored = ingest_search_with_embeddings(
+        conn,
+        query,
+        &pages,
+        &source,
+        answer.citations.len(),
+        answer.elapsed_ms as u64,
+        embedder.as_mut(),
+    )?;
+
+    // The query itself is embedded too, so that a later query can be
+    // compared against the queries that found this material.
+    if let (Some(query_id), Some(embedder)) = (stored.query_id, embedder.as_mut()) {
+        if let Ok(vector) = embedder.embed(query) {
+            let _ = crate::embed::store_query(conn, query_id, embedder.model_name(), &vector);
+        }
+    }
+
+    Ok(stored)
 }
 
 #[cfg(test)]

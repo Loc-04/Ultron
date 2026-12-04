@@ -1,0 +1,23 @@
+{
+  "name": "ultron-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Ultron Web GUI — TypeScript/Vite single-page client for the Ultron server API",
+  "license": "MIT",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "playwright test",
+    "test:headed": "playwright test --headed",
+    "test:report": "playwright show-report"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.49.1",
+    "@types/node": "22.10.5",
+    "typescript": "5.7.3",
+    "vite": "6.0.7"
+  }
+}

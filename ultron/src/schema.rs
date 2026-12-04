@@ -18,7 +18,7 @@
 /// The schema version this build expects.
 ///
 /// Bump this whenever [`migrations`] gains an entry.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// Every migration, in order. Index `n` is applied when `user_version` is
 /// `n`, and brings it to `n + 1`.
@@ -135,6 +135,94 @@ pub fn migrations() -> Vec<&'static str> {
             INSERT INTO unit_fts(rowid, title, body) VALUES (new.id, new.title, new.body);
         END;
         "#,
+        // ---- v2 -> v3: the pipeline's own tables ---------------------------
+        //
+        // Three new tables, all **additive** — nothing that already exists is
+        // touched, dropped or rewritten.
+        //
+        // 1. `raw_capture` — a bounded, retained snapshot of what a fetch
+        //    actually returned, *before* it was cleaned. It is the evidence
+        //    that the cleaned corpus was derived from something real.
+        // 2. `evidence_lineage` — the cleaned-evidence graph: which cleaned
+        //    evidence came from which raw capture, and which corpus unit it
+        //    became. This is what makes a pipeline row auditable.
+        // 3. `pipeline_run` — one row per pipeline execution, carrying the
+        //    quality scores and the watermarks that make the run resumable.
+        //
+        // The retention bound is *not* a schema constant: it is a column on
+        // `pipeline_run` (`raw_retention_max`, `raw_retention_days`), so the
+        // bound is configurable per run without another migration. The
+        // defaults come from the pipeline module and are applied when the
+        // row is written.
+        r#"
+        -- The raw, uncleaned snapshot of a fetch.
+        --
+        -- `fetched_at` is the *engine* timestamp when the page published the
+        -- document; it is NULL when the engine did not say, and it must
+        -- never be guessed. The ingestion timestamp lives in `captured_at`.
+        CREATE TABLE IF NOT EXISTS raw_capture (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            query_id      INTEGER REFERENCES query_log(id) ON DELETE SET NULL,
+            url           TEXT    NOT NULL DEFAULT '',
+            title         TEXT    NOT NULL DEFAULT '',
+            engine        TEXT    NOT NULL DEFAULT '',
+            raw_text      TEXT    NOT NULL DEFAULT '',
+            content_hash  TEXT    NOT NULL,
+            bytes         INTEGER NOT NULL DEFAULT 0,
+            fetched_at    INTEGER,
+            captured_at   INTEGER NOT NULL,
+            UNIQUE (content_hash)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_raw_capture_captured ON raw_capture(captured_at);
+        CREATE INDEX IF NOT EXISTS idx_raw_capture_query    ON raw_capture(query_id);
+
+        -- The cleaned-evidence lineage: raw capture -> cleaned evidence ->
+        -- corpus unit.
+        CREATE TABLE IF NOT EXISTS evidence_lineage (
+            id            INTEGER PRIMARY KEY AUTOINCREMENT,
+            raw_id        INTEGER NOT NULL REFERENCES raw_capture(id) ON DELETE CASCADE,
+            unit_id       INTEGER REFERENCES unit(id) ON DELETE SET NULL,
+            query_id      INTEGER REFERENCES query_log(id) ON DELETE SET NULL,
+            evidence_hash TEXT    NOT NULL,
+            engine        TEXT    NOT NULL DEFAULT '',
+            quality       REAL    NOT NULL DEFAULT 0,
+            cleaned_at    INTEGER NOT NULL,
+            UNIQUE (evidence_hash)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_evidence_raw     ON evidence_lineage(raw_id);
+        CREATE INDEX IF NOT EXISTS idx_evidence_unit    ON evidence_lineage(unit_id);
+        CREATE INDEX IF NOT EXISTS idx_evidence_cleaned ON evidence_lineage(cleaned_at);
+
+        -- One row per pipeline execution.
+        --
+        -- The watermarks (`wm_*`) are what make the pipeline **resumable**:
+        -- a run only looks at rows *after* the watermark of the last
+        -- successful run, so re-running never re-processes what is already
+        -- in the corpus.
+        CREATE TABLE IF NOT EXISTS pipeline_run (
+            id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+            started_at          INTEGER NOT NULL,
+            finished_at         INTEGER,
+            status              TEXT    NOT NULL DEFAULT 'running',
+            units_seen          INTEGER NOT NULL DEFAULT 0,
+            queries_seen        INTEGER NOT NULL DEFAULT 0,
+            units_added         INTEGER NOT NULL DEFAULT 0,
+            raw_captured        INTEGER NOT NULL DEFAULT 0,
+            evidence_created    INTEGER NOT NULL DEFAULT 0,
+            quality_score       REAL    NOT NULL DEFAULT 0,
+            wm_query_at         INTEGER NOT NULL DEFAULT 0,
+            wm_query_id         INTEGER NOT NULL DEFAULT 0,
+            wm_unit_at          INTEGER NOT NULL DEFAULT 0,
+            wm_unit_id          INTEGER NOT NULL DEFAULT 0,
+            raw_retention_max   INTEGER NOT NULL DEFAULT 500,
+            raw_retention_days  INTEGER NOT NULL DEFAULT 30,
+            error               TEXT    NOT NULL DEFAULT ''
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pipeline_run_started ON pipeline_run(started_at);
+        "#,
     ]
 }
 
@@ -187,6 +275,8 @@ pub enum EventKind {
     Index,
     /// The user read / opened a result.
     Read,
+    /// A pipeline run finished (or failed).
+    Pipeline,
 }
 
 impl EventKind {
@@ -200,6 +290,7 @@ impl EventKind {
             EventKind::Memo => "memo",
             EventKind::Index => "index",
             EventKind::Read => "read",
+            EventKind::Pipeline => "pipeline",
         }
     }
 
@@ -212,6 +303,7 @@ impl EventKind {
             "memo" => EventKind::Memo,
             "index" => EventKind::Index,
             "read" => EventKind::Read,
+            "pipeline" => EventKind::Pipeline,
             _ => EventKind::Search,
         }
     }
@@ -260,5 +352,42 @@ mod tests {
                 "the migrations never create the `{table}` table"
             );
         }
+    }
+
+    #[test]
+    fn the_pipeline_tables_are_created_by_a_migration() {
+        let all = migrations().join("\n");
+        for table in ["raw_capture", "evidence_lineage", "pipeline_run"] {
+            assert!(
+                all.contains(table),
+                "the migrations never create the `{table}` table"
+            );
+        }
+    }
+
+    #[test]
+    fn the_migration_is_additive_only() {
+        // Anti-goal A2: a migration may add tables and columns, but it must
+        // never drop or rewrite a column that holds user data.
+        let all = migrations().join("\n").to_lowercase();
+        for forbidden in [
+            "drop table",
+            "drop column",
+            "alter table",
+            "delete from",
+        ] {
+            assert!(
+                !all.contains(forbidden),
+                "the migrations contain a destructive statement: `{forbidden}`"
+            );
+        }
+    }
+
+    #[test]
+    fn the_raw_capture_is_keyed_on_its_content_hash() {
+        // The idempotency key of a raw capture: the same bytes fetched twice
+        // must not become two rows.
+        let all = migrations().join("\n");
+        assert!(all.contains("UNIQUE (content_hash)"));
     }
 }
