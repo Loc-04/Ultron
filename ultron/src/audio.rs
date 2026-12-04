@@ -412,6 +412,12 @@ impl Recognizer {
 
     /// Finish the current utterance and return the recognised sentence.
     pub fn finalize(&mut self) -> String {
+        // Capture sessions need not end on the 200 ms chunk boundary.
+        // Feed the remaining samples before signalling the end of input.
+        if !self.pending.is_empty() {
+            let remaining: Vec<f32> = self.pending.drain(..).collect();
+            self.stream.accept_waveform(self.sample_rate as i32, &remaining);
+        }
         let tail = vec![0.0f32; (self.sample_rate as usize) / 2];
         self.stream.accept_waveform(self.sample_rate as i32, &tail);
         self.stream.input_finished();
