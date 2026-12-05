@@ -507,6 +507,7 @@ pub struct PlaybackCursor {
     /// The buffer is already resampled to the device rate, so one output
     /// frame consumes exactly one source sample per channel.
     step: usize,
+    source_len: Option<usize>,
 }
 
 impl PlaybackCursor {
@@ -515,6 +516,7 @@ impl PlaybackCursor {
         Self {
             position: 0,
             step: step.max(1),
+            source_len: None,
         }
     }
 
@@ -525,22 +527,20 @@ impl PlaybackCursor {
 
     /// Whether the end of the buffer has been reached.
     pub fn finished(&self) -> bool {
-        self.position >= self.step
+        self.source_len.is_some_and(|len| self.position >= len)
     }
 
     /// Read the next `frames` source samples, returning `None` once the
     /// buffer is exhausted.
     ///
-    /// The returned slice is exactly `frames` samples long, so a caller can
-    /// copy it straight into an output buffer without bounds checks.
-    pub fn next_frame(&mut self, source: &[f32], frames: usize) -> Option<&[f32]> {
-        if source.is_empty() {
+    /// The final slice can be shorter than `frames`; the device callback
+    /// uses `next_frame_padded` when it needs a fixed-size buffer.
+    pub fn next_frame<'a>(&mut self, source: &'a [f32], frames: usize) -> Option<&'a [f32]> {
+        self.source_len = Some(source.len());
+        if frames == 0 || self.position >= source.len() {
             return None;
         }
-        let end = self.position.checked_add(frames)?;
-        if end > source.len() {
-            return None;
-        }
+        let end = self.position.saturating_add(frames).min(source.len());
         let frame = &source[self.position..end];
         self.position = end;
         Some(frame)
@@ -553,6 +553,7 @@ impl PlaybackCursor {
     /// frames at a fixed rate, so the tail of the clip has to be padded
     /// instead of the stream simply stopping.
     pub fn next_frame_padded(&mut self, source: &[f32], frames: usize) -> Vec<f32> {
+        self.source_len = Some(source.len());
         let mut out = Vec::with_capacity(frames);
         if source.is_empty() {
             out.resize(frames, 0.0);
@@ -569,6 +570,7 @@ impl PlaybackCursor {
     /// Rewind the cursor to the beginning of the buffer.
     pub fn reset(&mut self) {
         self.position = 0;
+        self.source_len = None;
     }
 }
 
@@ -772,7 +774,7 @@ mod tests {
         // A positive full-scale sample must land on the same value in both
         // representations.
         let from_i16 = to_mono_i16(&[32767], 1)[0];
-        let from_u16 = to_mono_u16(&[32767], 1)[0];
+        let from_u16 = to_mono_u16(&[65535], 1)[0];
         assert!(
             (from_i16 - from_u16).abs() < 1e-6,
             "{from_i16} vs {from_u16}"
@@ -792,6 +794,7 @@ mod tests {
         let first = cursor.next_frame(&source, 4).unwrap();
         assert_eq!(first, &[0.0, 1.0, 2.0, 3.0]);
         assert_eq!(cursor.position(), 4);
+        assert!(!cursor.finished());
 
         let second = cursor.next_frame(&source, 4).unwrap();
         assert_eq!(second, &[4.0, 5.0, 6.0, 7.0]);

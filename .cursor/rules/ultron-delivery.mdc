@@ -1,0 +1,15 @@
+---
+description: Ultron delivery boundaries and evidence gates
+alwaysApply: true
+---
+
+- Preserve Windows Smart App Control settings. Do not disable or weaken SAC.
+- Deliver in this repository: Windows Python launcher/audio bridge; Rust business logic in a local Docker service; CLI and Web GUI share the service.
+- No LLM, autonomous AI agent, cloud speech processing, telemetry, or raw audio persistence by default. First-release speech acceptance is English only.
+- Public keyless HTTP APIs/pages are allowed for online search. Never claim online search works without a network or that no API key means no APIs.
+- Preserve user databases, models, settings and credentials. Use temporary data roots and fixtures for tests. Never clear/reseed user data implicitly.
+- Attribute failures: external throttling/device denial must be reported; internal retry/parsing/classification faults must be fixed, not waived.
+- Follow approved P0-P7 acceptance gates. Existing files, historical test counts and delegated-task success are not completion evidence.
+- Real clap, speech accuracy and audibility require user/device acceptance. Mark required unobserved cases Unverified, never Passed.
+- After each verified phase, report evidence/failures/unverified checks and commit/push coherent changes with English messages. Never commit user data, models, recordings, environments or tokens.
+- Do not silently lower quality/performance targets, expand scope or claim completion while required tests remain blocked/unverified.

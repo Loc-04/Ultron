@@ -78,6 +78,20 @@ mod tests {
         out
     }
     #[test]
+    #[ignore = "requires installed local ASR models; run explicitly in the model-backed gate"]
+    fn installed_recognizer_finalizes_short_tails_and_reuses_sessions() {
+        let config = Config::load();
+        let model = |name| config.resolve_model(name).expect("install the ASR models before running this test");
+        let mut recognizer = audio::Recognizer::new(&model("encoder.onnx"), &model("decoder.onnx"), &model("joiner.onnx"), &model("tokens.txt"), &model("bpe.model"), 2).unwrap();
+        for frames in [317, 3201, 97] {
+            recognizer.reset();
+            recognizer.accept(&vec![0.0; frames]);
+            assert!(recognizer.finalize().is_empty(), "silence must not become a question");
+        }
+        // This checks model/stream lifecycle only, not speech accuracy.
+    }
+
+    #[test]
     fn accepts_pcm_and_preserves_samples() {
         let data = packet(serde_json::json!({"format":"f32le-mono","sample_rate":48000,"frames":2}), &[0.25,-0.5]);
         let (header, samples) = receive(&mut data.as_slice()).unwrap();

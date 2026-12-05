@@ -45,6 +45,7 @@ case "${1:-}" in
     "")        PROFILE="release" ;;
     *)         echo "unknown option: $1" >&2; exit 2 ;;
 esac
+if [ "$#" -gt 0 ]; then shift; fi
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PROJECT/target}"
 
@@ -52,7 +53,7 @@ LOG="$(mktemp)"
 trap 'rm -f "$LOG"' EXIT
 
 echo "── pass 1: build (may fail at piper-phonemize) ──"
-if cargo build --locked --profile "$PROFILE" 2>&1 | tee "$LOG"; then
+if cargo build --locked --profile "$PROFILE" "$@" 2>&1 | tee "$LOG"; then
     echo "── build succeeded on the first pass ──"
     exit 0
 fi
@@ -71,7 +72,7 @@ ARCHIVE="$(bash "$ROOT/scripts/espeak-env.sh")"
 echo "   espeak-ng data: $ARCHIVE"
 
 export ESPEAK_NG_DATA_PATH="$ARCHIVE"
-cargo build --locked --profile "$PROFILE"
+cargo build --locked --profile "$PROFILE" "$@"
 
 echo
 echo "── built: $CARGO_TARGET_DIR/$PROFILE/ultron ──"

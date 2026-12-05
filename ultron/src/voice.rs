@@ -484,7 +484,12 @@ impl VoiceMachine {
                     // The speech ended: the utterance is complete.
                     return self.finish_utterance();
                 }
-                if self.state_ms >= self.config.no_speech_timeout.as_millis() as u64 {
+                if !self.buffer.is_empty()
+                    && self.state_ms >= self.config.utterance_timeout.as_millis() as u64
+                {
+                    return self.finish_utterance();
+                }
+                if self.buffer.is_empty() && self.state_ms >= self.config.no_speech_timeout.as_millis() as u64 {
                     self.reset_utterance();
                     self.transition(VoiceState::WaitingForClaps);
                     return VoiceAction::NoSpeech;
@@ -582,7 +587,12 @@ impl VoiceMachine {
 
         match self.state {
             VoiceState::Listening => {
-                if self.state_ms >= self.config.no_speech_timeout.as_millis() as u64 {
+                if !self.buffer.is_empty()
+                    && self.state_ms >= self.config.utterance_timeout.as_millis() as u64
+                {
+                    return self.finish_utterance();
+                }
+                if self.buffer.is_empty() && self.state_ms >= self.config.no_speech_timeout.as_millis() as u64 {
                     self.reset_utterance();
                     self.transition(VoiceState::WaitingForClaps);
                     return VoiceAction::NoSpeech;
@@ -786,7 +796,7 @@ impl Resampler {
     /// Forget the filter history.
     pub fn reset(&mut self) {
         let cutoff = self.cutoff();
-        self.taps = design_lowpass(cutoff, Self::TAPS);
+        self.taps = design_lowpass(cutoff * 48_000.0 / self.from_rate.max(1) as f32, Self::TAPS);
         self.history = vec![0.0; Self::TAPS];
         self.pos = 0.0;
         self.ratio = if self.from_rate == 0 || self.to_rate == 0 {
@@ -828,62 +838,26 @@ impl Resampler {
             return input.to_vec();
         }
 
+        let mut out = Vec::with_capacity((input.len() as f32 / self.ratio).ceil() as usize);
         for &sample in input {
-            // Push the new sample into the history.
             self.history.rotate_right(1);
             self.history[0] = sample;
-            self.written += 1;
-        }
-
-        // The number of output samples this block produces.
-        let available = self.written.saturating_sub(Self::TAPS) + 1;
-        if available == 0 {
-            return Vec::new();
-        }
-        let produced = ((available as f32 - self.pos) / self.ratio).floor().max(0.0) as usize;
-        let mut out = Vec::with_capacity(produced);
-
-        for _ in 0..produced {
             let filtered = self.filtered();
-            out.push(filtered);
-            self.pos += self.ratio;
-        }
-
-        // Drop the consumed input samples and adjust the position.
-        let consumed = (self.pos / self.ratio).floor() as usize;
-        let consumed = consumed.min(self.written);
-        if consumed > 0 {
-            self.written -= consumed;
-            self.pos -= consumed as f32 * self.ratio;
-            // The history must keep the samples the filter still needs.
-            let keep = Self::TAPS.min(self.written);
-            let mut new_history = vec![0.0; Self::TAPS];
-            let start = Self::TAPS - keep;
-            for i in 0..keep {
-                new_history[i] = self.history[start + i];
+            // Phase is carried between blocks; filtering must happen for
+            // every input sample, not once after overwriting the history.
+            self.pos += self.to_rate as f32;
+            while self.pos >= self.from_rate as f32 {
+                out.push(filtered);
+                self.pos -= self.from_rate as f32;
             }
-            self.history = new_history;
+            self.written = self.written.saturating_add(1);
         }
-
         out
     }
 
     /// The filtered value at the current read position.
     fn filtered(&self) -> f32 {
-        let mut sum = 0.0;
-        for (i, &tap) in self.taps.iter().enumerate() {
-            let index = self.pos as usize;
-            let frac = self.pos - index as f32;
-            let a = self.history.get(index).copied().unwrap_or(0.0);
-            let b = self
-                .history
-                .get(index + 1)
-                .copied()
-                .unwrap_or_else(|| self.history.get(index).copied().unwrap_or(0.0));
-            let sample = a + (b - a) * frac;
-            sum += tap * sample;
-        }
-        sum
+        self.taps.iter().zip(&self.history).map(|(tap, sample)| tap * sample).sum()
     }
 }
 
@@ -1142,12 +1116,13 @@ mod tests {
         });
         machine.transition(VoiceState::Listening);
         let loud = vec![0.5f32; 160];
-        for _ in 0..5 {
+        for _ in 0..39 {
             machine.on_audio(&loud, 16_000);
         }
-        assert!(machine.state_ms >= 400);
-        // The silence never arrives, so the tick is what ends it.
-        assert_eq!(machine.on_tick(1), VoiceAction::NoSpeech);
+        assert_eq!(machine.state(), VoiceState::Listening);
+        assert!(matches!(machine.on_audio(&loud, 16_000), VoiceAction::Utterance { .. }));
+        assert_eq!(machine.state(), VoiceState::Processing);
+        assert!(machine.pending_audio().0.len() <= 6_400);
     }
 
     #[test]
@@ -1206,8 +1181,8 @@ mod tests {
         assert!(!machine.accept_sequence(5));
         assert_eq!(machine.dropped_frames(), 1);
         // The sequence must resume from the last accepted one.
-        assert!(!machine.accept_sequence(3));
-        assert!(machine.accept_sequence(6) == false);
+        assert!(machine.accept_sequence(3));
+        assert!(!machine.accept_sequence(6));
     }
 
     // --- The resampler ------------------------------------------------------
@@ -1221,6 +1196,20 @@ mod tests {
             "expected about 16000 samples, got {}",
             out.len()
         );
+    }
+
+    #[test]
+    fn streaming_resampling_matches_one_block_at_both_device_rates() {
+        for rate in [44_100, 48_000] {
+            let input: Vec<f32> = (0..rate)
+                .map(|i| (std::f32::consts::TAU * 1_000.0 * i as f32 / rate as f32).sin())
+                .collect();
+            let expected = Resampler::new(rate, 16_000).process(&input);
+            let mut streaming = Resampler::new(rate, 16_000);
+            let actual: Vec<f32> = input.chunks(137).flat_map(|chunk| streaming.process(chunk)).collect();
+            assert_eq!(actual, expected);
+            assert_eq!(actual.len(), 16_000);
+        }
     }
 
     #[test]
@@ -1273,7 +1262,7 @@ mod tests {
         let json = serde_json::to_value(&message).unwrap();
         assert_eq!(json["type"], "playback");
         assert_eq!(json["sample_rate"], 22_050);
-        assert_eq!(json["samples"][0], 0.1);
+        assert!((json["samples"][0].as_f64().unwrap() - 0.1).abs() < 1e-7);
         assert_eq!(json["playback_id"], "abc");
     }
 

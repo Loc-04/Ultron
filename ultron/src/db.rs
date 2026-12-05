@@ -342,6 +342,35 @@ mod tests {
     }
 
     #[test]
+    fn a_real_legacy_database_preserves_records_and_provenance_on_reopen() {
+        let root = std::env::temp_dir().join(format!("ultron-migrate-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("legacy.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            configure(&conn).unwrap();
+            for sql in migrations().iter().take(2) { conn.execute_batch(sql).unwrap(); }
+            conn.execute_batch("PRAGMA user_version = 2").unwrap();
+            conn.execute("INSERT INTO unit(kind,title,url,body,source,created_at,content_hash) VALUES('web','Legacy','https://example.test','Legacy durable corpus text','fixture',123,'legacy-persist')", []).unwrap();
+            conn.execute("INSERT INTO query_log(id,text,at) VALUES(7,'legacy query',123)", []).unwrap();
+            conn.execute("INSERT INTO unit_query(unit_id,query_id) SELECT id,7 FROM unit WHERE content_hash='legacy-persist'", []).unwrap();
+        }
+        {
+            let conn = open(&path).unwrap();
+            assert_eq!(version(&conn).unwrap(), SCHEMA_VERSION);
+            let saved: (String, String, i64) = conn.query_row("SELECT body,url,created_at FROM unit WHERE content_hash='legacy-persist'", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(saved, ("Legacy durable corpus text".into(), "https://example.test".into(), 123));
+            let hits: i64 = conn.query_row("SELECT count(*) FROM unit_fts WHERE unit_fts MATCH 'durable'", [], |r| r.get(0)).unwrap();
+            assert_eq!(hits, 1);
+            let violations: i64 = conn.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get(0)).unwrap();
+            assert_eq!(violations, 0);
+            let origin: String = conn.query_row("SELECT q.text FROM query_log q JOIN unit_query uq ON q.id=uq.query_id JOIN unit u ON u.id=uq.unit_id WHERE u.content_hash='legacy-persist'", [], |r| r.get(0)).unwrap();
+            assert_eq!(origin, "legacy query");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn unit_kind_is_stored_as_text() {
         let conn = open_in_memory().unwrap();
         conn.execute(

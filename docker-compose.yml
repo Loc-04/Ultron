@@ -2,9 +2,9 @@
 #
 # `docker compose up build` builds, tests and self-tests the crate on Linux,
 # where no Application Control policy can block a freshly compiled build
-# script. The product itself still ships as a native Windows `ultron.exe`
-# (see scripts/build-release.ps1) because the GUI, the microphone and the
-# speakers are properties of the host OS.
+# script. Daily delivery uses the headless Rust server image and a Windows
+# Python audio bridge. The native desktop build is retained as an optional
+# legacy target; this file does not grant containers access to host audio.
 #
 #   docker compose up build       -> compile + test + self-test
 #   docker compose up models      -> download the offline models
@@ -62,7 +62,7 @@ services:
     ports:
       - "127.0.0.1:${ULTRON_PORT:-4760}:4760"
     volumes:
-      - ./data:/data
+      - ${ULTRON_HOME:-./data}:/data
     environment:
       ULTRON_HOME: /data
       ULTRON_TOKEN: ${ULTRON_TOKEN:-}
@@ -80,7 +80,7 @@ services:
       target: runtime
     profiles: [verify]
     volumes:
-      - ./data:/data
+      - ${ULTRON_HOME:-./data}:/data
     environment:
       ULTRON_HOME: /data
     command: ["--self-test"]
@@ -92,7 +92,7 @@ services:
       target: runtime
     profiles: [cli]
     volumes:
-      - ./data:/data
+      - ${ULTRON_HOME:-./data}:/data
     environment:
       ULTRON_HOME: /data
     entrypoint: ["/usr/local/bin/ultron"]
@@ -106,7 +106,7 @@ services:
     profiles: [models]
     working_dir: /models
     volumes:
-      - ./data/models:/models
+      - ${ULTRON_HOME:-./data}/models:/models
     environment:
       ULTRON_MODELS_DIR: /models
     entrypoint: ["sh", "-c"]
@@ -117,10 +117,11 @@ services:
         tts=https://github.com/rhasspy/piper/releases/download/2023.11.14-2
         get() {
           if [ -s "$$2" ]; then
-            echo "[skip] $2"
+            echo "[skip] $$2"
           else
-            echo "[get ] $2"
-            curl -sSL --retry 3 --fail -o "$$2" "$$1"
+            echo "[get ] $$2"
+            curl -sSL --retry 3 --fail -o "$$2.partial" "$$1"
+            mv "$$2.partial" "$$2"
           fi
         }
         mkdir -p asr tts

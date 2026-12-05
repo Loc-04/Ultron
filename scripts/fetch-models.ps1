@@ -3,9 +3,10 @@
     Download the offline ASR / TTS models required by Ultron.
 
 .DESCRIPTION
-    Ultron runs fully offline: the speech recogniser and the speech
-    synthesiser are ONNX models that are *not* stored in the repository
-    (about 70 MB). This script fetches them from Hugging Face into `models/`.
+    Speech inference runs offline after installation. Models are not stored
+    in the repository. This script downloads them from Hugging Face into
+    <DataDir>/models (ULTRON_HOME or repository data/ by default).
+    Live web search still requires network access.
 
     Models
     ------
@@ -20,13 +21,15 @@
 [CmdletBinding()]
 param(
     # Force a re-download even when the file already exists.
-    [switch]$Force
+    [switch]$Force,
+    [string]$DataDir = $env:ULTRON_HOME
 )
 
 $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
-$modelsDir = Join-Path $root 'models'
+if (-not $DataDir) { $DataDir = Join-Path $root 'data' }
+$modelsDir = Join-Path $DataDir 'models'
 $asrDir = Join-Path $modelsDir 'asr'
 $ttsDir = Join-Path $modelsDir 'tts'
 
@@ -58,16 +61,18 @@ function Get-File {
         [string]$Dest,
         [switch]$Force
     )
-    if ((Test-Path $Dest) -and -not $Force) {
+    if ((Test-Path $Dest) -and (Get-Item $Dest).Length -gt 0 -and -not $Force) {
         $size = [math]::Round((Get-Item $Dest).Length / 1MB, 1)
         Write-Host ("  [skip] {0} ({1} MB) — already present" -f (Split-Path $Dest -Leaf), $size)
         return
     }
     Write-Host ("  [get ] {0}" -f (Split-Path $Dest -Leaf))
-    & curl.exe -sS -L --retry 3 --fail -o $Dest $Url
-    if ($LASTEXITCODE -ne 0) {
-        throw "download failed: $Url"
+    $partial = "$Dest.partial"
+    & curl.exe -sS -L --retry 3 --fail -o $partial $Url
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $partial) -or (Get-Item $partial).Length -eq 0) {
+        throw "download failed: $Url (incomplete file: $partial)"
     }
+    Move-Item -LiteralPath $partial -Destination $Dest -Force
     $size = [math]::Round((Get-Item $Dest).Length / 1MB, 1)
     Write-Host ("         -> {0} MB" -f $size)
 }

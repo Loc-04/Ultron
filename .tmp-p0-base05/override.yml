@@ -1,0 +1,10 @@
+# Isolated override for P0 BASE-05 verification.
+#
+# Redirects the `models` service away from the user's ./data/models into an
+# isolated temporary directory, so the verification never touches real data.
+# Used only by the BASE-05 investigation; NOT a project file.
+
+services:
+  models:
+    volumes:
+      - ../.tmp-p0-base05/compose-models:/models

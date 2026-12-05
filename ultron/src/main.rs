@@ -34,7 +34,8 @@ fn usage() {
     ultron --speak "<text>"      synthesise and play speech
     ultron --stats               print the corpus and activity statistics
     ultron --dump [n]            print the most recent corpus units
-    ultron --self-test           run the built-in self test
+    ultron --self-test           run the offline built-in self test
+    ultron --self-test --online  additionally probe live search sources
     ultron --version             print the version
 
   OPTIONS:
@@ -143,8 +144,13 @@ fn cmd_speak(text: &str) -> anyhow::Result<()> {
         speech.sample_rate,
         speech.samples.len() as f32 / speech.sample_rate as f32
     );
-    ultron::audio::play_samples(&speech.samples, speech.sample_rate)?;
-    Ok(())
+    #[cfg(feature = "desktop")]
+    {
+        ultron::audio::play_samples(&speech.samples, speech.sample_rate)?;
+        Ok(())
+    }
+    #[cfg(not(feature = "desktop"))]
+    anyhow::bail!("Audio playback requires the Windows audio bridge; headless synthesis completed without playback")
 }
 
 /// Find a model file in a directory or in the repository `models/tts` folder.
@@ -157,7 +163,7 @@ fn find_model(dir: &std::path::Path, file: &str) -> Option<std::path::PathBuf> {
 }
 
 /// The automated self test.
-fn cmd_self_test() -> anyhow::Result<()> {
+fn cmd_self_test(online: bool) -> anyhow::Result<()> {
     let mut passed = 0usize;
     let mut total = 0usize;
     let mut failures: Vec<String> = Vec::new();
@@ -401,6 +407,8 @@ fn cmd_self_test() -> anyhow::Result<()> {
     );
 
     // --- Theme -------------------------------------------------------------
+    #[cfg(feature = "desktop")]
+    {
     println!("\n[theme]");
     let palette = ultron::theme::UltronPalette::default_dark();
     check!(
@@ -411,6 +419,8 @@ fn cmd_self_test() -> anyhow::Result<()> {
         "hsv_to_rgb maps pure red",
         ultron::theme::hsv_to_rgb(0.0, 1.0, 1.0) == egui::Color32::from_rgb(255, 0, 0)
     );
+
+    }
 
     // --- Models on disk ----------------------------------------------------
     println!("\n[models]");
@@ -452,6 +462,8 @@ fn cmd_self_test() -> anyhow::Result<()> {
         config.resolve_model("encoder.onnx").is_some()
     );
 
+    // Live probes are opt-in: the offline gate must not contact engines.
+    if online {
     // --- Live network ------------------------------------------------------
     println!("\n[network — live]");
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -503,6 +515,10 @@ fn cmd_self_test() -> anyhow::Result<()> {
             println!("  ~ the live search could not reach the network: {e}");
             println!("      (external dependency — not counted as a failure)");
         }
+    }
+
+    } else {
+        println!("\n[network — skipped; use --self-test --online for live probes]");
     }
 
     // --- Summary -----------------------------------------------------------
@@ -915,7 +931,7 @@ fn main() {
                 return;
             }
             "--self-test" => {
-                if let Err(e) = cmd_self_test() {
+                if let Err(e) = cmd_self_test(positional.iter().any(|arg| arg == "--online")) {
                     eprintln!("Error: {e}");
                     std::process::exit(1);
                 }

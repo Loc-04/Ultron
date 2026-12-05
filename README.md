@@ -1,5 +1,9 @@
 ﻿# Ultron
 
+> **Delivery status (2026-12-05):** CLI + Web GUI migration is in progress, not a released one-command product. The supported first-release speech target is English only. The architecture is a Windows Python launcher/audio bridge and a local Rust service in Docker, with SAC unchanged. The legacy desktop interface is optional. Public web search needs network access and uses keyless HTTP APIs/pages; corpus recall and speech inference are local. Runtime ONNX libraries and models are required: this is not a standalone executable.
+>
+> The sections below describe the historical desktop implementation and are being reconciled with delivery. Claims of Vietnamese support, a standalone executable, and finished Web GUI delivery below are not current acceptance claims. See [the acceptance checklist](docs/audio-bridge-checklist.md) for verified versus unverified results.
+
 > Personal AI Assistant — offline Vietnamese + English speech, an independent
 > search engine, deep research and local need analysis.
 > **No API key. No cloud AI agent. No account. No telemetry.**

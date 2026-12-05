@@ -340,7 +340,7 @@ pub struct AppState {
     /// The service configuration.
     pub config: ServiceConfig,
     /// The single database connection. Every write goes through this mutex.
-    pub db: Mutex<Connection>,
+    pub db: Arc<Mutex<Connection>>,
     /// The configuration file.
     pub settings: RwLock<Config>,
     /// The search engine.
@@ -404,7 +404,7 @@ impl AppState {
 
         Ok(Arc::new(Self {
             config,
-            db: Mutex::new(db),
+            db: Arc::new(Mutex::new(db)),
             settings: RwLock::new(settings),
             engine: RwLock::new(engine),
             jobs: Mutex::new(HashMap::new()),
@@ -891,16 +891,7 @@ async fn search_inner(
     .map_err(|error| ApiError::internal(format!("the storage task failed: {error}")))?;
 
     let stored = match stored {
-        Ok(Ok(report)) => report,
-        // A storage failure must not hide the answer: the user asked a
-        // question and got one.
-        Ok(Err(error)) => {
-            state.emit(json!({
-                "type": "warning",
-                "message": format!("the answer could not be stored: {error}"),
-            }));
-            None
-        }
+        Ok(report) => Some(report),
         Err(error) => {
             state.emit(json!({
                 "type": "warning",
@@ -955,20 +946,21 @@ pub async fn recall(
         return Err(ApiError::bad_request("the query must not be empty"));
     }
     let limit = request.limit.unwrap_or(20).clamp(1, 200);
-    recall_inner(&state, &query, limit).await
+    recall_inner(&state, &query, limit).await.map(Json)
 }
 
 /// The recall itself.
 async fn recall_inner(state: &Arc<AppState>, query: &str, limit: usize) -> ApiResult<Value> {
     let db = state.db.clone();
     let query = query.to_string();
+    let query_for_db = query.clone();
     let hits = tokio::task::spawn_blocking(move || {
         let guard = db.blocking_lock();
         let options = crate::retrieval::RetrievalOptions {
             limit,
             ..Default::default()
         };
-        crate::retrieval::search_lexical(&guard, &query, &options)
+        crate::retrieval::search_lexical(&guard, &query_for_db, &options)
     })
     .await
     .map_err(|error| ApiError::internal(format!("the recall task failed: {error}")))?
@@ -1167,12 +1159,10 @@ pub async fn pipeline_run(
 
     let outcome = tokio::task::spawn_blocking(move || {
         let mut guard = state_for_job.db.blocking_lock();
-        match query {
-            // A query-scoped run is a refinement of the plain run: the
-            // pipeline module owns the decision of what a query means.
-            Some(ref text) => crate::pipeline::run_with_query(&mut guard, text),
-            None => crate::pipeline::run(&mut guard),
+        if query.as_ref().is_some_and(|text| !text.trim().is_empty()) {
+            anyhow::bail!("query-scoped pipeline runs are not supported; run the incremental corpus pipeline without a query");
         }
+        crate::pipeline::run(&mut guard)
     })
     .await
     .map_err(|error| ApiError::internal(format!("the pipeline task failed: {error}")))?;
@@ -1180,11 +1170,11 @@ pub async fn pipeline_run(
     state.finish_job(&request_id).await;
 
     match outcome {
-        Ok(Ok(value)) => {
+        Ok(value) => {
             state.emit(json!({"type": "pipeline", "ok": true}));
             Ok(Json(value))
         }
-        Ok(Err(error)) => {
+        Err(error) => {
             state.emit(json!({"type": "pipeline", "ok": false, "message": error.to_string()}));
             Err(ApiError::internal(format!("the pipeline failed: {error}")))
         }
@@ -1210,7 +1200,8 @@ pub async fn pipeline_export(State(state): State<Arc<AppState>>) -> ApiResult<Js
     let db = state.db.clone();
     let value = tokio::task::spawn_blocking(move || {
         let guard = db.blocking_lock();
-        crate::pipeline::export(&guard)
+        crate::pipeline::export_json(&guard)
+            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(Into::into))
     })
     .await
     .map_err(|error| ApiError::internal(format!("the export task failed: {error}")))?
@@ -1277,7 +1268,7 @@ async fn events_stream(state: Arc<AppState>, mut socket: WebSocket) {
     // The first message tells the browser the stream is open.
     if socket
         .send(Message::Text(
-            json!({"type": "hello", "version": crate::VERSION}).to_string(),
+            json!({"type": "hello", "version": crate::VERSION}).to_string().into(),
         ))
         .await
         .is_err()
@@ -1290,7 +1281,7 @@ async fn events_stream(state: Arc<AppState>, mut socket: WebSocket) {
             event = receiver.recv() => {
                 match event {
                     Ok(value) => {
-                        if socket.send(Message::Text(value.to_string())).await.is_err() {
+                        if socket.send(Message::Text(value.to_string().into())).await.is_err() {
                             return;
                         }
                     }
@@ -1298,7 +1289,7 @@ async fn events_stream(state: Arc<AppState>, mut socket: WebSocket) {
                     // stream continues; the missed events are reported.
                     Err(broadcast::error::RecvError::Lagged(missed)) => {
                         let notice = json!({"type": "lagged", "missed": missed});
-                        if socket.send(Message::Text(notice.to_string())).await.is_err() {
+                        if socket.send(Message::Text(notice.to_string().into())).await.is_err() {
                             return;
                         }
                     }
@@ -1370,19 +1361,19 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                 match machine.on_tick(250) {
                     VoiceAction::NoSpeech => {
                         let event = json!({"type": "state", "state": VoiceState::WaitingForClaps.as_str()});
-                        if socket.send(Message::Text(event.to_string())).await.is_err() {
+                        if socket.send(Message::Text(event.to_string().into())).await.is_err() {
                             return;
                         }
                     }
                     VoiceAction::PlaybackDone => {
                         if let Some(id) = playback_id.take() {
                             let event = json!({"type": "playback_finished", "playback_id": id});
-                            if socket.send(Message::Text(event.to_string())).await.is_err() {
+                            if socket.send(Message::Text(event.to_string().into())).await.is_err() {
                                 return;
                             }
                         }
                         let event = json!({"type": "state", "state": VoiceState::WaitingForClaps.as_str()});
-                        if socket.send(Message::Text(event.to_string())).await.is_err() {
+                        if socket.send(Message::Text(event.to_string().into())).await.is_err() {
                             return;
                         }
                     }
@@ -1398,7 +1389,7 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
             Ok(Message::Text(text)) => {
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
                     let error = json!({"type": "error", "message": "the message is not JSON"});
-                    if socket.send(Message::Text(error.to_string())).await.is_err() {
+                    if socket.send(Message::Text(error.to_string().into())).await.is_err() {
                         return;
                     }
                     continue;
@@ -1410,7 +1401,7 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                             Ok(configure) => configure,
                             Err(error) => {
                                 let reply = json!({"type": "error", "message": error.to_string()});
-                                if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                                if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
                                     return;
                                 }
                                 continue;
@@ -1420,7 +1411,7 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                             .contains(&configure.sample_rate)
                         {
                             let reply = json!({"type": "error", "message": "the sample rate is not supported"});
-                            if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                            if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
                                 return;
                             }
                             continue;
@@ -1431,7 +1422,7 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                             "sample_rate": configure.sample_rate,
                             "asr_sample_rate": crate::voice::ASR_SAMPLE_RATE,
                         });
-                        if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
                             return;
                         }
                     }
@@ -1448,7 +1439,7 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                                 "type": "state",
                                 "state": VoiceState::WaitingForClaps.as_str(),
                             });
-                            if socket.send(Message::Text(event.to_string())).await.is_err() {
+                            if socket.send(Message::Text(event.to_string().into())).await.is_err() {
                                 return;
                             }
                         }
@@ -1456,13 +1447,13 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                     Some("stop") => {
                         machine.reset_utterance();
                         let event = json!({"type": "state", "state": VoiceState::Idle.as_str()});
-                        if socket.send(Message::Text(event.to_string())).await.is_err() {
+                        if socket.send(Message::Text(event.to_string().into())).await.is_err() {
                             return;
                         }
                     }
                     _ => {
                         let reply = json!({"type": "error", "message": "unknown message type"});
-                        if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
                             return;
                         }
                     }
@@ -1471,7 +1462,7 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
             Ok(Message::Binary(bytes)) => {
                 if !configured {
                     let reply = json!({"type": "error", "message": "send the configuration first"});
-                    if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
                         return;
                     }
                     continue;
@@ -1481,7 +1472,7 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                     Ok(parsed) => parsed,
                     Err(error) => {
                         let reply = json!({"type": "error", "message": error.to_string()});
-                        if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
                             return;
                         }
                         continue;
@@ -1496,7 +1487,7 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                         "message": "the frame sequence is not contiguous",
                         "seq": header.seq,
                     });
-                    if socket.send(Message::Text(reply.to_string())).await.is_err() {
+                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
                         return;
                     }
                     continue;
@@ -1532,7 +1523,7 @@ async fn handle_voice_action(
                 "type": "state",
                 "state": VoiceState::Listening.as_str(),
             });
-            if socket.send(Message::Text(event.to_string())).await.is_err() {
+            if socket.send(Message::Text(event.to_string().into())).await.is_err() {
                 return;
             }
         }
@@ -1545,18 +1536,18 @@ async fn handle_voice_action(
                 "type": "state",
                 "state": VoiceState::Processing.as_str(),
             });
-            if socket.send(Message::Text(event.to_string())).await.is_err() {
+            if socket.send(Message::Text(event.to_string().into())).await.is_err() {
                 return;
             }
             let text = run_asr(state, &audio, rate).await;
             match text {
                 Ok(text) => {
                     let action = machine.complete_utterance(&text);
-                    handle_voice_action(state, socket, machine, playback_id, action).await;
+                    Box::pin(handle_voice_action(state, socket, machine, playback_id, action)).await;
                 }
                 Err(error) => {
                     let action = machine.fail_utterance(&error);
-                    handle_voice_action(state, socket, machine, playback_id, action).await;
+                    Box::pin(handle_voice_action(state, socket, machine, playback_id, action)).await;
                 }
             }
         }
@@ -1566,7 +1557,7 @@ async fn handle_voice_action(
                 "state": VoiceState::Processing.as_str(),
                 "text": text,
             });
-            if socket.send(Message::Text(event.to_string())).await.is_err() {
+            if socket.send(Message::Text(event.to_string().into())).await.is_err() {
                 return;
             }
 
@@ -1575,7 +1566,7 @@ async fn handle_voice_action(
                 Ok(answer) => answer,
                 Err(error) => {
                     let action = machine.fail_utterance(&error);
-                    handle_voice_action(state, socket, machine, playback_id, action).await;
+                    Box::pin(handle_voice_action(state, socket, machine, playback_id, action)).await;
                     return;
                 }
             };
@@ -1584,7 +1575,7 @@ async fn handle_voice_action(
                 Ok(speech) => speech,
                 Err(error) => {
                     let action = machine.fail_utterance(&error);
-                    handle_voice_action(state, socket, machine, playback_id, action).await;
+                    Box::pin(handle_voice_action(state, socket, machine, playback_id, action)).await;
                     return;
                 }
             };
@@ -1595,14 +1586,14 @@ async fn handle_voice_action(
             machine.start_playback();
 
             let payload = serde_json::to_string(&message).unwrap_or_default();
-            if socket.send(Message::Text(payload)).await.is_err() {
+            if socket.send(Message::Text(payload.into())).await.is_err() {
                 return;
             }
             let event = json!({
                 "type": "state",
                 "state": VoiceState::Speaking.as_str(),
             });
-            socket.send(Message::Text(event.to_string())).await.ok();
+            socket.send(Message::Text(event.to_string().into())).await.ok();
         }
         VoiceAction::NoSpeech => {
             state.emit(json!({"type": "no_speech"}));
@@ -1611,12 +1602,12 @@ async fn handle_voice_action(
                 "state": VoiceState::WaitingForClaps.as_str(),
                 "reason": "no_speech",
             });
-            socket.send(Message::Text(event.to_string())).await.ok();
+            socket.send(Message::Text(event.to_string().into())).await.ok();
         }
         VoiceAction::PlaybackDone => {
             if let Some(id) = playback_id.take() {
                 let event = json!({"type": "playback_finished", "playback_id": id});
-                if socket.send(Message::Text(event.to_string())).await.is_err() {
+                if socket.send(Message::Text(event.to_string().into())).await.is_err() {
                     return;
                 }
             }
@@ -1624,7 +1615,7 @@ async fn handle_voice_action(
                 "type": "state",
                 "state": VoiceState::WaitingForClaps.as_str(),
             });
-            socket.send(Message::Text(event.to_string())).await.ok();
+            socket.send(Message::Text(event.to_string().into())).await.ok();
         }
         VoiceAction::Failed { reason } => {
             state.emit(json!({"type": "voice_error", "message": reason}));
@@ -1633,7 +1624,7 @@ async fn handle_voice_action(
                 "state": VoiceState::WaitingForClaps.as_str(),
                 "reason": reason,
             });
-            socket.send(Message::Text(event.to_string())).await.ok();
+            socket.send(Message::Text(event.to_string().into())).await.ok();
         }
     }
 }

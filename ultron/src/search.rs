@@ -2129,6 +2129,7 @@ fn compare_pair(
             // about different periods.
             let time_context = match (&l.time_context, &r.time_context) {
                 (Some(a), Some(b)) if a != b => Some(format!("{a} vs {b}")),
+                (Some(a), Some(_)) => Some(a.clone()),
                 (Some(a), None) => Some(a.clone()),
                 (None, Some(b)) => Some(b.clone()),
                 (None, None) => None,

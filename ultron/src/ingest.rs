@@ -246,7 +246,7 @@ pub fn ingest_pages_with_embeddings(
     pages: &[(String, String, String)],
     source: &str,
     query_id: Option<i64>,
-    embedder: Option<&mut crate::embed::Embedder>,
+    mut embedder: Option<&mut crate::embed::Embedder>,
 ) -> Result<IngestReport> {
     let mut total = IngestReport::default();
     for (title, url, body) in pages {
@@ -266,7 +266,7 @@ pub fn ingest_pages_with_embeddings(
         // already in the database.
         if embedder.is_some() {
             for unit_id in &report.unit_ids {
-                embed_unit(conn, *unit_id, embedder, &mut total);
+                embed_unit(conn, *unit_id, embedder.as_deref_mut(), &mut total);
             }
         }
         if let Some(error) = &report.embedding_error {

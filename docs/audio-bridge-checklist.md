@@ -17,6 +17,24 @@ No search, TTS playback, automatic wake, or background microphone service is add
 - [ ] Verify known spoken English against expected transcription.
 - [ ] User confirms speech is captured clearly.
 
+## CLI + Web GUI continuation: P0 baseline
+
+The one-request spike above is historical evidence, not acceptance of the continuous service. The current delivery remains in progress. No phase is complete merely because files or tests exist.
+
+- [x] Headless all-target compile passed after service/core integration repairs.
+- [x] Optional legacy desktop all-target compile passed (warnings remain).
+- [x] Offline unit/corpus/protocol regression run passed: 176 + 10 + 3 tests before the additional baseline cases.
+- [x] Runtime image built from its compiled artifact stage without pre-existing application artifacts in that stage; both binaries and shared libraries are present.
+- [x] Updated verification gate and additional migration/streaming cases pass: 178 library tests, 10 corpus tests, 3 protocol tests; the model-backed test is separately executed, not silently counted as passed when ignored.
+- [x] Runtime health/readiness probes verified over HTTP with isolated data: health `ok`, readiness `degraded` with ASR/TTS unavailable.
+- [ ] Model installation/repeated-download behavior verified in an isolated data root.
+- [x] Full release/offline gate passed in an isolated temporary data root (release build, target check, L1, protocol, L2, offline self-test, benchmarks; 200 seconds total). Installed-model short-tail/repeated-silence-session test passed separately (22.89 seconds test execution); this is not speech-quality acceptance.
+- [ ] P0 accepted, committed and pushed.
+
+Latest repeat of the full offline gate passed in 142 seconds. Local synthetic benchmark (608 units): ingestion 1.975 ms, lexical recall 7.638 ms; hybrid unavailable without the embedding model. These are single-run baseline measurements, not release p95 or quality acceptance. Python 3.12.10 dependency dry-run resolved all pinned runtime packages. Rust formatting check reports pre-existing formatting drift across the crate; this is not reported as passed.
+
+Tests use isolated databases/data roots. No user database is cleared or reseeded. Real clap, transcription quality, and audibility remain unverified and require user participation in later phases. The Web GUI and `rusty-ultron` daily startup have not been accepted.
+
 ## Execution boundaries
 
 The assistant installs/runs Python dependencies, implements the sender and worker,

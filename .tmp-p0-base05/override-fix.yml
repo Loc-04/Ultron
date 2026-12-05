@@ -1,0 +1,38 @@
+# CANDIDATE FIX (not applied to the repo) for the compose `models` service.
+#
+# The current service points at GitHub release paths that do not exist
+# (HTTP 404 on every file). The k2-fsa 'asr-models' release only publishes
+# .tar.bz2 archives, never individual .onnx assets, and the rhasspy/piper
+# release '2023.11.14-2' publishes only binaries (no voices/ directory).
+#
+# This variant uses the same Hugging Face per-file URLs that
+# scripts/fetch-models.ps1 already uses and that were proven to work.
+
+services:
+  models:
+    volumes:
+      - ../.tmp-p0-base05/compose-models:/models
+    command:
+      - |
+        set -e
+        asr=https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/resolve/main
+        tts=https://huggingface.co/csukuangfj/vits-piper-en_US-amy-low/resolve/main
+        get() {
+          if [ -s "$$2" ]; then
+            echo "[skip] $$2"
+          else
+            echo "[get ] $$2"
+            curl -sSL --retry 3 --fail -o "$$2.partial" "$$1"
+            mv "$$2.partial" "$$2"
+          fi
+        }
+        mkdir -p asr tts
+        get "$$asr/encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/encoder.onnx
+        get "$$asr/decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/decoder.onnx
+        get "$$asr/joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/joiner.onnx
+        get "$$asr/tokens.txt" asr/tokens.txt
+        get "$$asr/bpe.model" asr/bpe.model
+        get "$$tts/en_US-amy-low.onnx" tts/en_US-amy-low.onnx
+        get "$$tts/en_US-amy-low.onnx.json" tts/en_US-amy-low.onnx.json
+        get "$$tts/tokens.txt" tts/en_tokens.txt
+        echo 'models ready'

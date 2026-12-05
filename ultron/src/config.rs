@@ -96,7 +96,7 @@ pub struct TtsConfig {
 impl Default for TtsConfig {
     fn default() -> Self {
         Self {
-            en_model_dir: AppPaths::Local.dir().join("models").join("tts").join("en"),
+            en_model_dir: AppPaths::Local.dir().join("models").join("tts"),
             num_threads: 2,
             speed: 1.0,
             enabled: true,

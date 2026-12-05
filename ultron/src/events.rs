@@ -195,7 +195,7 @@ impl Weekday {
     /// than the same event seen from another machine, and a heat map whose
     /// cells move when the user travels is a heat map that lies.
     pub fn of(ts: i64) -> Weekday {
-        use chrono::{DateTime, Datelike, Utc};
+        use chrono::{DateTime, Datelike, TimeZone, Utc};
         let dt: DateTime<Utc> = Utc
             .timestamp_opt(ts, 0)
             .single()
@@ -214,7 +214,7 @@ impl Weekday {
 
 /// The hour of a day, in **UTC**, 0..=23.
 pub fn utc_hour(ts: i64) -> usize {
-    use chrono::{DateTime, Timelike, Utc};
+    use chrono::{DateTime, TimeZone, Timelike, Utc};
     let dt: DateTime<Utc> = Utc
         .timestamp_opt(ts, 0)
         .single()
@@ -268,6 +268,7 @@ impl HourWeekdayHeatmap {
 
         let cells = (0..7)
             .flat_map(|w| {
+                let counts = &counts;
                 (0..24).map(move |h| {
                     let weekday = match w {
                         0 => Weekday::Mon,

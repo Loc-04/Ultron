@@ -41,6 +41,10 @@ fn answer(pages: &[(&str, &str, &str)]) -> Answer {
                 score: 0.9,
             })
             .collect(),
+        plan: None,
+        evidence: vec![],
+        comparisons: vec![],
+        deduped: vec![],
         sub_queries: vec![],
         elapsed_ms: 42,
         engines_used: vec!["wikipedia".into()],

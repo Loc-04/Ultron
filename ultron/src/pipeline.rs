@@ -377,7 +377,7 @@ pub fn raw_capture_count(conn: &Connection) -> Result<i64> {
 
 /// A piece of cleaned evidence: text that survived the cleaning, with a
 /// quality score.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CleanedEvidence {
     /// The id of the raw capture it came from.
     pub raw_id: i64,
@@ -938,7 +938,7 @@ fn prune_raw_captures(conn: &Connection, max: i64, days: i64) -> Result<i64> {
         pruned += conn.execute(
             "DELETE FROM raw_capture WHERE captured_at < ?1",
             [cutoff],
-        )?;
+        )? as i64;
     }
 
     if max >= 0 {
@@ -1239,8 +1239,8 @@ pub fn export_csv(conn: &Connection) -> Result<String> {
         let (eid, raw_id, unit_id, query_id, engine, quality, url, title, captured_at, cleaned_at) = row?;
         out.push_str(&format!(
             "{eid},{raw_id},{},{},{},{quality:.4},{},{},{captured_at},{cleaned_at}\n",
-            csv_field(&unit_id.map(|v| v.to_string())),
-            csv_field(&query_id.map(|v| v.to_string())),
+            csv_field(&unit_id.map(|v| v.to_string()).unwrap_or_default()),
+            csv_field(&query_id.map(|v| v.to_string()).unwrap_or_default()),
             csv_field(&engine),
             csv_field(&url),
             csv_field(&title),
@@ -1266,12 +1266,12 @@ fn csv_field(value: &str) -> String {
 pub fn export_runs_csv(conn: &Connection) -> Result<String> {
     let mut out = String::new();
     out.push_str(
-        "run_id,started_at,finished_at,status,units_seen,queries_seen,units_added,\
+        "run_id,status,units_seen,queries_seen,units_added,\
          raw_captured,evidence_created,quality_score,error\n",
     );
     for report in runs(conn, 1_000)? {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{},{},{:.4},{}\n",
+            "{},{},{},{},{},{},{},{:.4},{}\n",
             report.run_id,
             report.status.map(|s| s.as_str()).unwrap_or("unknown"),
             report.units_seen,

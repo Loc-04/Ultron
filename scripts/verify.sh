@@ -34,7 +34,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The container mounts the crate's `src/` directly into /build/src, so the
 # project root is not always $ROOT/ultron. `ULTRON_PROJECT_DIR` overrides it.
 PROJECT="${ULTRON_PROJECT_DIR:-$ROOT/ultron}"
-DATA="${ULTRON_HOME:-$ROOT/data}"
+MODEL_HOME="${ULTRON_HOME:-$ROOT/data}"
+# Verification never writes corpus/settings into the user's data directory.
+DATA="$(mktemp -d)"
+trap 'rm -rf "$DATA"' EXIT
+if [ -d "$MODEL_HOME/models" ]; then
+  ln -s "$MODEL_HOME/models" "$DATA/models"
+fi
+export ULTRON_HOME="$DATA"
 
 ONLINE=0
 QUICK=0
@@ -78,29 +85,31 @@ echo "==========================================================="
 
 # --- 1. The build -------------------------------------------------------
 if [ "$QUICK" -eq 1 ]; then
-  step "build (skipped — --quick)" true
+  echo "SKIPPED: release build (--quick); not full release acceptance"
 else
-  step "release build" cargo build --release --locked
+  step "release build" bash "$ROOT/scripts/build.sh" --release --no-default-features
 fi
 
 # --- 2. The unit tests --------------------------------------------------
-step "L1 unit tests" cargo test --locked --lib
+step "headless target check" cargo check --locked --no-default-features --all-targets
+step "L1 unit tests" cargo test --locked --no-default-features --lib
+step "audio protocol tests" cargo test --locked --no-default-features --example audio_worker
 
 # --- 3. The behaviour tests ---------------------------------------------
-step "L2 behaviour tests" cargo test --locked --test l2_corpus_pipeline
+step "L2 behaviour tests" cargo test --locked --no-default-features --test l2_corpus_pipeline
 
 # --- 4. The self-test ---------------------------------------------------
 # The self-test opens a real database, runs the real machinery and reports
 # what it observed. It is the closest thing to "the application starts".
 if [ "$QUICK" -eq 1 ]; then
-  step "self-test (skipped — --quick)" true
+  echo "SKIPPED: self-test (--quick)"
 else
   step "self-test" ./target/release/ultron --data-dir "$DATA" --self-test
 fi
 
 # --- 5. The benchmarks --------------------------------------------------
 if [ "$QUICK" -eq 1 ]; then
-  step "benchmarks (skipped — --quick)" true
+  echo "SKIPPED: benchmarks (--quick)"
 else
   step "benchmarks" ./target/release/ultron --data-dir "$DATA" --bench
 fi

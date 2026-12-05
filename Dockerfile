@@ -1,8 +1,8 @@
 # Ultron — build & test image (Linux).
 #
-# This image is the TOOLCHAIN, not the runtime. The product itself is a
-# native Windows executable (`ultron.exe`) because it needs a real display, a
-# real microphone and real speakers. Linux containers have none of those.
+# The builder supplies the Linux toolchain; runtime ships the headless Rust
+# service and CLI. Windows Python owns microphone/speaker access. The legacy
+# native desktop target is optional and is checked separately.
 #
 # Why build here at all? Because this host runs Windows Smart App Control in
 # *enforcement* mode, which blocks every freshly compiled, unsigned
@@ -28,6 +28,7 @@ ENV RUST_BACKTRACE=1
 # through CARGO_HOME. Pointing CARGO_HOME somewhere else makes the shim
 # fail with `cargo: command not found`.
 ENV CARGO_TARGET_DIR=/build/target
+ENV ULTRON_PROJECT_DIR=/build
 
 # `bash -l` (a *login* shell) re-reads /etc/profile, which on Debian
 # resets PATH and drops /usr/local/cargo/bin. Every command therefore uses
@@ -96,14 +97,7 @@ ENV ESPEAK_NG_DATA_PATH=/usr/share/espeak-ng-data
 # `runtime` image can ship them and the test stage can run the binary
 # without a host-wide installation.
 FROM builder AS compiled
-RUN bash scripts/build.sh --release
-
-FROM node:22-bookworm-slim AS web-build
-WORKDIR /web
-COPY web/package*.json ./
-RUN npm ci
-COPY web/ ./
-RUN npm run build
+RUN bash scripts/build.sh --release --no-default-features
 
 FROM compiled AS runtime-libs
 
@@ -135,11 +129,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY --from=builder /build/target/release/ultron /usr/local/bin/ultron
+COPY --from=compiled /build/target/release/ultron /usr/local/bin/ultron
+COPY --from=compiled /build/target/release/ultron-server /usr/local/bin/ultron-server
 # The shared ONNX Runtime and the sherpa-onnx C API, next to the binary so
 # that the dynamic loader finds them without a system-wide installation.
 COPY --from=runtime-libs /runtime-libs /usr/local/lib/ultron
 ENV LD_LIBRARY_PATH=/usr/local/lib/ultron
+ENV ORT_DYLIB_PATH=/usr/local/lib/ultron/libonnxruntime.so
 
 ENTRYPOINT ["/usr/local/bin/ultron"]
 CMD ["--self-test"]
