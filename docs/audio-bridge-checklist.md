@@ -29,7 +29,7 @@ The one-request spike above is historical evidence, not acceptance of the contin
 - [x] Runtime health/readiness probes verified over HTTP with isolated data: health `ok`, readiness `degraded` with ASR/TTS unavailable.
 - [x] Model installation/repeated-download behavior verified in an isolated data root.
 - [x] Full release/offline gate passed in an isolated temporary data root (release build, target check, L1, protocol, L2, offline self-test, benchmarks; 200 seconds total). Installed-model short-tail/repeated-silence-session test passed separately (22.89 seconds test execution); this is not speech-quality acceptance.
-- [ ] P0 accepted, committed and pushed.
+- [x] P0 accepted, committed and pushed.
 
 ### P0 evidence log (2026-12-06)
 
@@ -45,6 +45,12 @@ Measured in this session, not carried over from earlier reports.
 | P0-6 | second compose run; SHA256 of all 8 compose files vs all 8 PowerShell files | all 8 identical; second run skipped 8/8 with mtime unchanged | Passed |
 | P0-7 | `ultron-server` with a read-only model mount and a writable temp data root | logs: `voice models are ready`; `/api/health` → `{"status":"ok"}`; `/api/ready` → `{"status":"ready","voice":{"asr_ready":true,"tts_ready":true}}` | Passed |
 | P0-8 | `Select-String` on README for the removed claims | only two hits remain, both explicit negations/history: line 20 "There is no standalone executable", line 288 "The previous build shipped…" | Passed |
+| P0-11 | `docker compose build --no-cache server` (empty build cache), then self-test and probes on that image | rebuilt in 169 s, exit 0, new image `611f7f29b9f4`; self-test 41/41 with models mounted; `/api/health` → ok; `/api/ready` → `asr_ready:true`, `tts_ready:true`; server log `voice models are ready` | Passed |
+| P0-12 | `git push origin master` after four scoped commits | `b37f643..f2c0f35`, working tree clean, `## master...origin/master` | Passed |
+
+- The self-test fails 6 checks when no model is mounted, and passes 41/41 when the models
+  are mounted read-only. This is correct behaviour, not a broken image: the self-test
+  reports missing models. Do not run the image's default `CMD` and call it a failure.
 
 Notes recorded during P0:
 
