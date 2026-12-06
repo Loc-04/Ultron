@@ -56,10 +56,15 @@ Notes recorded during P0:
   removed. Any probe container must now use `--rm` and a temp root deleted in the same run.
 - The image's default `CMD` is `--self-test`, so a bare `docker run ultron-server:local`
   runs the self-test and exits. Services must override the entrypoint.
-- Known defect for P2-9 (not P0): `scripts/ultron_cli.py` posts to `/api/pipeline` and
-  `/api/export`, but the server serves `POST /api/pipeline/run` and
-  `GET /api/pipeline/export`. Two advertised CLI commands would 404. Recorded here so it
-  cannot be silently forgotten; it must be reconciled in P2 and not waived.
+- Known defect for P2-9 (not P0): `scripts/ultron_cli.py` advertises nine commands, but four
+  post to routes the service never serves. Measured 2026-12-06 by reading both sides:
+  `pipeline` → `POST /api/pipeline` (service serves `/api/pipeline/run`),
+  `run` → `POST /api/run` (no such route),
+  `export` → `POST /api/export` (service serves `GET /api/pipeline/export`),
+  `say` → `POST /api/speak` (no such route).
+  Only `search`, `recall`, `status`, `doctor` and `stop` line up. This must be reconciled in
+  P2-9 and not waived: either add the routes or fix the CLI, and whichever way it goes the
+  CLI and the service must agree.
 - `web/` holds only `api/normalize.ts` and `api/types.ts` — no `src/main.ts`, no views, no
   lockfile. This host has no `node`/`npm`. P5 cannot start until a toolchain decision is
   made (host Node install, or a frontend build stage in the Dockerfile).
