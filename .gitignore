@@ -29,3 +29,16 @@ desktop.ini
 
 # ── Local runtime config ───────────────────────────────────────────────────
 config.json
+
+# ── Python bytecode & caches ───────────────────────────────────────────────
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# ── Virtual environments ──────────────────────────────────────────────────
+.venv/
+venv/
+
+# ── Temporary scratch dirs & partial artefacts ────────────────────────────
+.tmp-*/
+*.partial

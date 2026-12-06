@@ -1,4 +1,0 @@
-﻿services:
-  models:
-    volumes:
-      - D:/Ultron/.tmp-p0-base05/final-check:/models
