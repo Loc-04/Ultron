@@ -55,23 +55,78 @@ $downloads = @(
 
 # `curl.exe` is used on purpose: `Invoke-WebRequest` buffers large files in
 # memory and frequently stalls on multi-hundred-megabyte downloads.
+
+# Ask the server for the expected size of the remote object. Hugging Face
+# answers a HEAD on `resolve/main/<file>` with a redirect to the CDN; the
+# final response carries `content-length`, and the redirect itself carries
+# `x-linked-size`. Both are followed, so the value is the true payload size.
+# Returns $null when the server does not expose a usable size.
+function Get-RemoteSize {
+    param([string]$Url)
+
+    $headers = & curl.exe -sSIL --max-time 60 $Url 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host ("         ! HEAD failed for {0} — size unknown" -f $Url) -ForegroundColor Yellow
+        return $null
+    }
+
+    $linked = [regex]::Matches($headers, '(?im)^x-linked-size:\s*(\d+)\s*$')
+    if ($linked.Count -gt 0) {
+        return [int64]$linked[$linked.Count - 1].Groups[1].Value
+    }
+
+    $length = [regex]::Matches($headers, '(?im)^content-length:\s*(\d+)\s*$')
+    if ($length.Count -gt 0) {
+        return [int64]$length[$length.Count - 1].Groups[1].Value
+    }
+
+    return $null
+}
+
 function Get-File {
     param(
         [string]$Url,
         [string]$Dest,
         [switch]$Force
     )
-    if ((Test-Path $Dest) -and (Get-Item $Dest).Length -gt 0 -and -not $Force) {
-        $size = [math]::Round((Get-Item $Dest).Length / 1MB, 1)
-        Write-Host ("  [skip] {0} ({1} MB) — already present" -f (Split-Path $Dest -Leaf), $size)
-        return
+
+    $leaf = Split-Path $Dest -Leaf
+
+    if ((Test-Path $Dest) -and -not $Force) {
+        $local = (Get-Item $Dest).Length
+        $remote = Get-RemoteSize -Url $Url
+        if ($null -ne $remote -and $local -eq $remote) {
+            $size = [math]::Round($local / 1MB, 1)
+            Write-Host ("  [skip] {0} ({1} MB) — already present" -f $leaf, $size)
+            return
+        }
+        if ($null -eq $remote) {
+            Write-Host ("         ! {0}: remote size unknown — re-downloading" -f $leaf) -ForegroundColor Yellow
+        }
+        else {
+            Write-Host ("         ! {0}: size mismatch (local {1} B, remote {2} B) — re-downloading" -f $leaf, $local, $remote) -ForegroundColor Yellow
+        }
     }
-    Write-Host ("  [get ] {0}" -f (Split-Path $Dest -Leaf))
+
+    Write-Host ("  [get ] {0}" -f $leaf)
     $partial = "$Dest.partial"
+    if (Test-Path $partial) { Remove-Item -LiteralPath $partial -Force }
     & curl.exe -sS -L --retry 3 --fail -o $partial $Url
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path $partial) -or (Get-Item $partial).Length -eq 0) {
         throw "download failed: $Url (incomplete file: $partial)"
     }
+
+    # Fail loudly when the payload is shorter than the server promised: a
+    # truncated download must never be promoted to the final destination.
+    $remote = Get-RemoteSize -Url $Url
+    if ($null -ne $remote) {
+        $actual = (Get-Item $partial).Length
+        if ($actual -ne $remote) {
+            Remove-Item -LiteralPath $partial -Force -ErrorAction SilentlyContinue
+            throw "download failed: $Url (truncated: got $actual bytes, expected $remote bytes)"
+        }
+    }
+
     Move-Item -LiteralPath $partial -Destination $Dest -Force
     $size = [math]::Round((Get-Item $Dest).Length / 1MB, 1)
     Write-Host ("         -> {0} MB" -f $size)

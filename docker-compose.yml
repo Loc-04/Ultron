@@ -101,20 +101,20 @@ services:
 
   # Downloads the offline ASR / TTS models into ./data/models.
   # The models are plain files, so this service only needs curl and a shell.
+  # The URLs mirror scripts/fetch-models.ps1 exactly, so both paths produce
+  # the same bytes for the same model file.
   models:
     image: curlimages/curl:8.11.1
     profiles: [models]
     working_dir: /models
     volumes:
       - ${ULTRON_HOME:-./data}/models:/models
-    environment:
-      ULTRON_MODELS_DIR: /models
     entrypoint: ["sh", "-c"]
     command:
       - |
         set -e
-        base=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
-        tts=https://github.com/rhasspy/piper/releases/download/2023.11.14-2
+        asr=https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26/resolve/main
+        tts=https://huggingface.co/csukuangfj/vits-piper-en_US-amy-low/resolve/main
         get() {
           if [ -s "$$2" ]; then
             echo "[skip] $$2"
@@ -125,14 +125,14 @@ services:
           fi
         }
         mkdir -p asr tts
-        get "$$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/encoder.onnx
-        get "$$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/decoder.onnx
-        get "$$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/joiner.onnx
-        get "$$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/tokens.txt" asr/tokens.txt
-        get "$$base/sherpa-onnx-streaming-zipformer-small-en-us-2023-06-26/bpe.model" asr/bpe.model
-        get "$$tts/en/en_US-amy-low.onnx" tts/en_US-amy-low.onnx
-        get "$$tts/en/en_US-amy-low.onnx.json" tts/en_US-amy-low.onnx.json
-        get "$$tts/en/tokens.txt" tts/en_tokens.txt
+        get "$$asr/encoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/encoder.onnx
+        get "$$asr/decoder-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/decoder.onnx
+        get "$$asr/joiner-epoch-99-avg-1-chunk-16-left-128.int8.onnx" asr/joiner.onnx
+        get "$$asr/tokens.txt" asr/tokens.txt
+        get "$$asr/bpe.model" asr/bpe.model
+        get "$$tts/en_US-amy-low.onnx" tts/en_US-amy-low.onnx
+        get "$$tts/en_US-amy-low.onnx.json" tts/en_US-amy-low.onnx.json
+        get "$$tts/tokens.txt" tts/en_tokens.txt
         echo 'models ready'
 
 volumes:
