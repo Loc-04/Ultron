@@ -27,9 +27,43 @@ The one-request spike above is historical evidence, not acceptance of the contin
 - [x] Runtime image built from its compiled artifact stage without pre-existing application artifacts in that stage; both binaries and shared libraries are present.
 - [x] Updated verification gate and additional migration/streaming cases pass: 178 library tests, 10 corpus tests, 3 protocol tests; the model-backed test is separately executed, not silently counted as passed when ignored.
 - [x] Runtime health/readiness probes verified over HTTP with isolated data: health `ok`, readiness `degraded` with ASR/TTS unavailable.
-- [ ] Model installation/repeated-download behavior verified in an isolated data root.
+- [x] Model installation/repeated-download behavior verified in an isolated data root.
 - [x] Full release/offline gate passed in an isolated temporary data root (release build, target check, L1, protocol, L2, offline self-test, benchmarks; 200 seconds total). Installed-model short-tail/repeated-silence-session test passed separately (22.89 seconds test execution); this is not speech-quality acceptance.
 - [ ] P0 accepted, committed and pushed.
+
+### P0 evidence log (2026-12-06)
+
+Measured in this session, not carried over from earlier reports.
+
+| Row | What was checked | Observed result | Outcome |
+|---|---|---|---|
+| P0-1 | `git ls-files` filtered for `__pycache__`, `.tmp-p0-base05`, `.pyc` | empty; local copies still on disk (8 + 10 files) | Passed |
+| P0-2 | `git check-ignore -v` on junk paths, `*.partial`, `.venv/x` | all matched by `.gitignore:34/39/43/44`; no pre-existing rule removed | Passed |
+| P0-3 | `docker compose --profile models run --rm models` into an isolated temp root | exit 0, `models ready`, 8/8 files in the `asr/` + `tts/` layout | Passed |
+| P0-4 | `git grep ULTRON_MODELS_DIR` repo-wide | no match | Passed |
+| P0-5 | `scripts/fetch-models.ps1` against the installed models; plus a 1 KiB-truncated copy in a separate temp root | 8/8 `[skip]` when sizes match; the truncated file is re-downloaded to its true 4164 bytes | Passed |
+| P0-6 | second compose run; SHA256 of all 8 compose files vs all 8 PowerShell files | all 8 identical; second run skipped 8/8 with mtime unchanged | Passed |
+| P0-7 | `ultron-server` with a read-only model mount and a writable temp data root | logs: `voice models are ready`; `/api/health` → `{"status":"ok"}`; `/api/ready` → `{"status":"ready","voice":{"asr_ready":true,"tts_ready":true}}` | Passed |
+| P0-8 | `Select-String` on README for the removed claims | only two hits remain, both explicit negations/history: line 20 "There is no standalone executable", line 288 "The previous build shipped…" | Passed |
+
+Notes recorded during P0:
+
+- `/api/ready` answers without a bearer token. This is deliberate and unit-tested
+  (`only_the_probes_are_public`); health and readiness must answer when the token is
+  wrong, which is when a supervisor needs them. The port stays loopback-only.
+- Three orphan `ultron-server:local` containers from the previous P0 session were still
+  running after 25 hours against deleted temp paths, holding ~217 MB RAM. Stopped and
+  removed. Any probe container must now use `--rm` and a temp root deleted in the same run.
+- The image's default `CMD` is `--self-test`, so a bare `docker run ultron-server:local`
+  runs the self-test and exits. Services must override the entrypoint.
+- Known defect for P2-9 (not P0): `scripts/ultron_cli.py` posts to `/api/pipeline` and
+  `/api/export`, but the server serves `POST /api/pipeline/run` and
+  `GET /api/pipeline/export`. Two advertised CLI commands would 404. Recorded here so it
+  cannot be silently forgotten; it must be reconciled in P2 and not waived.
+- `web/` holds only `api/normalize.ts` and `api/types.ts` — no `src/main.ts`, no views, no
+  lockfile. This host has no `node`/`npm`. P5 cannot start until a toolchain decision is
+  made (host Node install, or a frontend build stage in the Dockerfile).
+
 
 Latest repeat of the full offline gate passed in 142 seconds. Local synthetic benchmark (608 units): ingestion 1.975 ms, lexical recall 7.638 ms; hybrid unavailable without the embedding model. These are single-run baseline measurements, not release p95 or quality acceptance. Python 3.12.10 dependency dry-run resolved all pinned runtime packages. Rust formatting check reports pre-existing formatting drift across the crate; this is not reported as passed.
 

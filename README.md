@@ -1,340 +1,410 @@
 ﻿# Ultron
 
-> **Delivery status (2026-12-05):** CLI + Web GUI migration is in progress, not a released one-command product. The supported first-release speech target is English only. The architecture is a Windows Python launcher/audio bridge and a local Rust service in Docker, with SAC unchanged. The legacy desktop interface is optional. Public web search needs network access and uses keyless HTTP APIs/pages; corpus recall and speech inference are local. Runtime ONNX libraries and models are required: this is not a standalone executable.
+> **Delivery status — 2026-12-06.**
 >
-> The sections below describe the historical desktop implementation and are being reconciled with delivery. Claims of Vietnamese support, a standalone executable, and finished Web GUI delivery below are not current acceptance claims. See [the acceptance checklist](docs/audio-bridge-checklist.md) for verified versus unverified results.
+> The CLI + Web GUI delivery is **in progress**. The service, the launcher,
+> the audio bridge and the CLI exist and are exercised by the automated
+> suite, but the one-command daily startup and the Web GUI have **not** been
+> accepted yet. Real speech recognition accuracy, real clap detection and
+> audible playback are **unverified** — they need a person, a microphone and
+> a pair of speakers.
+>
+> The authoritative verified-vs-unverified status lives in
+> [docs/audio-bridge-checklist.md](docs/audio-bridge-checklist.md). Read that
+> file before believing any claim in this README.
+>
+> **First-release speech target: English only.** One ASR model, one TTS
+> voice. The Vietnamese voice and the multilingual ASR model of the previous
+> desktop build are gone and are not coming back in this release.
+>
+> **There is no standalone executable.** The product needs a Windows Python
+> launcher, an audio bridge and a Rust service running in Docker. See
+> [What it is](#2-what-it-is).
 
-> Personal AI Assistant — offline Vietnamese + English speech, an independent
-> search engine, deep research and local need analysis.
-> **No API key. No cloud AI agent. No account. No telemetry.**
+Ultron is a local-first personal intelligence system: an independent search
+engine, an accumulating corpus you can search again, and a voice interface
+that wakes on a double clap.
 
-Rust · Windows · fully self-contained · MIT
+**No API key. No cloud AI agent. No account. No telemetry.**
+
+Rust · Windows + Docker · MIT
 
 [![Rust](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 ---
 
-## 1. What it is
+## 1. Status at a glance
 
-Ultron is a **desktop personal assistant** written entirely in Rust. It is
-designed to be *the only assistant on your machine that needs nothing*:
+| Component | State | Notes |
+|---|---|---|
+| Rust service (`ultron-server`) | Implemented | HTTP + WebSocket API in `ultron/src/server.rs`; runs in Docker |
+| Windows launcher + audio bridge | Implemented | `scripts/ultron_launcher.py`, `scripts/ultron_audio_bridge.py` |
+| One-command `rusty-ultron` startup | **Not accepted** | The launcher code exists; the daily startup has not been accepted |
+| CLI (`rusty-ultron <command>`) | Implemented | Thin HTTP forwarder in `scripts/ultron_cli.py` |
+| Web GUI (`web/`) | **Not delivered** | Scaffolding only — see [Web GUI](#8-web-gui) |
+| Offline models | Installed, English only | See [Models](#5-models) |
+| Verification gate | `scripts/verify.sh` | The command that answers "is this build good?" |
+| Real clap, real speech, real audio out | **Unverified** | Requires the user with hardware |
 
-| Requirement | How Ultron satisfies it |
-|---|---|
-| Understands Vietnamese and English | Offline Zipformer transducer (ONNX) — one model, both languages |
-| Speaks Vietnamese and English | Offline Piper VITS neural TTS — two voices, automatic language routing |
-| No API key | Every subsystem is local or scrapes public endpoints anonymously |
-| No external AI agent | There is no LLM anywhere. All reasoning is deterministic statistics |
-| Wakes on a double clap | Pure-Rust DSP transient detector on the microphone RMS envelope |
-| Works as a search engine | A concurrent multi-engine metasearch with its own ranking and synthesis |
-| Customisable interface | egui/eframe with custom painters for the reactor core, grid and scan lines |
-| Ships as one executable | `cargo build --release` produces a standalone `.exe` |
-
-Ultron's first words are always:
-
-> *Hello sir, my pleasure to serve, what shall we do now*
+The line between "implemented" and "accepted" matters. A file existing is
+not evidence that it works; see [docs/audio-bridge-checklist.md](docs/audio-bridge-checklist.md)
+for what was actually observed.
 
 ---
 
-## 2. Architecture at a glance
+## 2. What it is
+
+Ultron has two search directions over one accumulating corpus, one SQLite
+file and zero cloud dependencies.
+
+**Forward** — a live web search. Ultron queries public search engines and
+Wikipedia directly, ranks the results itself, and produces an *extractive*
+answer with citations. No search API key, no hosted summariser.
+
+**Reverse** — a search of everything Ultron has already collected. Fetched
+pages are chunked, stored in SQLite with their provenance, indexed with
+FTS5/BM25 and — when the embedding model is present — a local ONNX embedding
+channel. The two channels are fused with Reciprocal Rank Fusion.
+
+The corpus *is* the product: the old Ultron searched the web, produced five
+sentences of summary and threw the fetched pages away. The new one keeps
+them.
+
+**Voice** — clap twice to wake it. The microphone stream goes to the Rust
+service over a websocket, the service recognises the utterance locally, and
+the answer is synthesised and played back. No raw audio is written to disk.
+
+---
+
+## 3. Architecture
 
 ```
-                 +-----------------------------------------------+
-                 |                  ULTRON                       |
-                 |                                               |
-  microphone --> |  [1] ClapDetector  (RMS transient)           |
-                 |         |                                     |
-                 |         v                                     |
-                 |  [2] Recognizer    (sherpa-onnx Zipformer)   |
-                 |         |  text (vi | en)                    |
-                 |         v                                     |
-                 |  [3] NLU            (language / intent /     |
-                 |                      TF-IDF keywords)          |
-                 |         |                                     |
-                 |    +----+----+                                |
-                 |    |         |                                |
-                 |    v         v                                |
-                 |  [4] Search  [5] NeedProfile                |
-                 |      |         (TF-IDF + cosine clustering)   |
-                 |      |                                     |
-                 |      v                                     |
-                 |  [6] Extractive synthesis + citations        |
-                 |      |                                     |
-                 |      v                                     |
-                 |  [7] Piper VITS  --> speakers               |
-                 +-----------------------------------------------+
-                                 |
-                                 v
-                     egui / eframe  (mech UI)
+   Windows host (the only place audio and data exist)
+   ┌──────────────────────────────────────────────────────────────┐
+   │  microphone                                                 │
+   │      │                                                     │
+   │      ▼                                                     │
+   │  Python audio bridge  ── websocket (PCM) ──┐                │
+   │  scripts/ultron_audio_bridge.py           │                │
+   │                                           │                │
+   │  Python launcher  ── supervises both ─────┼──► browser ──┐ │
+   │  scripts/ultron_launcher.py               │              │ │
+   └───────────────────────────────────────────┼──────────────┼─┘
+                                               │              │
+   ┌───────────────────────────────────────────┼──────────────┼─┐
+   │  Docker: ultron-server (Rust)             ▼              ▼ │
+   │  ultron/src/server.rs, ultron/src/bin/ultron-server.rs     │
+   │      ├── voice state machine  (clap → VAD → ASR → TTS)     │
+   │      ├── forward search       (Bing / Wikipedia / DDG / …) │
+   │      ├── corpus pipeline      (fetch → chunk → persist)   │
+   │      ├── reverse retrieval    (FTS5 BM25 + cosine + RRF)  │
+   │      └── dashboard            (SQL aggregates)             │
+   │                                                             │
+   │  SQLite: ultron.db  (units, embeddings, FTS index, events)  │
+   └─────────────────────────────────────────────────────────────┘
 ```
 
-Every numbered stage is explained, with its *why*, in
-[section 8 — How each subsystem works](#8-how-each-subsystem-works).
+### Why the split is where it is
 
-### Module map
+**Python owns the hardware, Rust owns the decisions.** Windows microphone
+capture and speaker playback are OS-level concerns that the Rust crates
+handle awkwardly and that Python handles in a few dozen lines. Everything
+that involves a *decision* — wake detection, recognition, search, ranking,
+synthesis, retrieval — lives in Rust, where it is testable without any
+hardware at all. The Python side never decides anything; it moves samples.
+
+**Docker holds the build and the service.** This host runs Windows Smart
+App Control in enforcement mode. SAC admits only binaries whose reputation
+it can verify, so a freshly compiled, unsigned procedural-macro DLL is
+blocked and the native build dies with `can't find crate for 'windows'`.
+Linux has no Application Control policy, so the same source tree compiles
+and tests cleanly in a container. The details and the Code Integrity log are
+in [docs/architecture.md](docs/architecture.md).
+
+**The container never touches the audio.** A Linux container has no audio
+device, and the Docker daemon cannot run Windows containers at all. The
+microphone stays on the host, in Python. This is why the bridge exists.
+
+### The modules that matter
 
 | Module | File | Responsibility |
 |---|---|---|
-| `main` | `ultron/src/main.rs` | CLI dispatcher (`--search`, `--deep`, `--speak`, `--self-test`) and GUI bootstrap |
-| `lib` | `ultron/src/lib.rs` | Module tree, `GREETING` constant, `VERSION` |
-| `app` | `ultron/src/app.rs` | `UltronApp` — owns state, wires threads, audio events and TTS playback |
-| `audio` | `ultron/src/audio.rs` | Microphone capture (`cpal`), clap detector, ASR recogniser, audio playback |
-| `tts` | `ultron/src/tts.rs` | Piper VITS speaker, voice selection, text normalisation for speech |
-| `search` | `ultron/src/search.rs` | The metasearch engine: fetch, parse, rank, synthesise, deep-research fan-out |
-| `analysis` | `ultron/src/analysis.rs` | Language/intent detection, keyword extraction, need profile, deep research report |
-| `net` | `ultron/src/net.rs` | HTTP client, HTML entity decoding, tag stripping, JSON residue removal |
-| `config` | `ultron/src/config.rs` | Persistent settings (`%APPDATA%\Ultron\config.json`) and model path resolution |
-| `theme` | `ultron/src/theme.rs` | Palette computation and custom painters (reactor core, grid, scan lines) |
-| `ui` | `ultron/src/ui.rs` | Widget layout for the console / research / analysis / settings tabs |
+| service | `ultron/src/server.rs` | The HTTP + WebSocket API, the auth middleware, the audio session |
+| server binary | `ultron/src/bin/ultron-server.rs` | Starts the service, loads the voice models in the background |
+| voice machine | `ultron/src/voice.rs` | The clap → VAD → ASR → TTS state machine, the resampler |
+| audio | `ultron/src/audio.rs` | The clap detector, the streaming recogniser, playback |
+| tts | `ultron/src/tts.rs` | The Piper VITS speaker |
+| search | `ultron/src/search.rs` | The metasearch engine: fetch, parse, rank, synthesise |
+| retrieval | `ultron/src/retrieval.rs` | FTS5 BM25 + the cosine channel + RRF fusion |
+| corpus | `ultron/src/unit.rs`, `ingest.rs` | The row model, chunking, idempotent insert |
+| database | `ultron/src/db.rs`, `schema.rs`, `events.rs` | Connection, migrations, the append-only event log |
+| paths | `ultron/src/paths.rs` | Resolves the data dir, the model dir and the DB path |
+| launcher | `scripts/ultron_launcher.py` | Takes the lock, starts Docker, the service and the bridge, supervises |
+| audio bridge | `scripts/ultron_audio_bridge.py` | Captures the microphone, streams PCM, plays the answer back |
+| protocol | `scripts/ultron_protocol.py` | The binary frame format shared by both sides |
+| CLI | `scripts/ultron_cli.py` | The command line, forwarding to the service over HTTP |
 
 ---
 
-## 3. Repository layout
+## 4. Entry points
 
-```
-Ultron/
-|-- ultron/                     <- the Rust crate
-|   |-- Cargo.toml
-|   |-- Cargo.lock
-|   |-- .cargo/config.toml      <- keeps build artefacts inside the project
-|   |-- src/                    <- 11 Rust modules (see table above)
-|   `-- target/                 <- build output (git-ignored)
-|-- models/                     <- ONNX models (git-ignored, ~444 MB)
-|   |-- asr/                    <- Zipformer encoder/decoder/joiner + tokens + bpe
-|   `-- tts/                    <- two Piper VITS voices + tokens
-|-- scripts/
-|   |-- fetch-models.ps1        <- downloads the models from Hugging Face
-|   `-- build-release.ps1       <- builds + packages a distributable bundle
-|-- dist/                       <- packaged releases (git-ignored)
-|-- .gitignore
-|-- LICENSE                     <- MIT
-`-- README.md
+There are four. None of them is a single self-contained binary.
+
+### The launcher — `scripts/ultron_launcher.py`
+
+The intended one-command startup. It takes a single-instance lock, makes
+sure Docker Desktop is up, makes sure the runtime image exists, starts the
+`server` compose service, starts the background audio bridge, prints
+`WAITING_FOR_CLAPS` and then **supervises**: it restarts the bridge if it
+dies and opens the browser the first time a wake event arrives.
+
+It stays in the foreground so you can see what it is doing and stop it with
+Ctrl+C. A second launcher refuses to run rather than fighting over the
+microphone.
+
+> **Status: not accepted.** The checklist records that "the Web GUI and
+> `rusty-ultron` daily startup have not been accepted". The code path
+> exists; the daily startup has not been signed off. Treat this as work in
+> progress, not as a working product entry point.
+
+### The service — `ultron-server` in Docker
+
+The headless Rust service. It exposes an HTTP API and two WebSocket
+endpoints, and it is the only component that performs a decision.
+
+| Endpoint | Method | Auth | Purpose |
+|---|---|---|---|
+| `/api/health` | GET | public | Liveness |
+| `/api/ready` | GET | public | Readiness, including the ASR/TTS availability |
+| `/api/status` | GET | bearer | The runtime status |
+| `/api/search` | POST | bearer | A forward (live web) search |
+| `/api/recall` | POST | bearer | A reverse (corpus) search |
+| `/api/cancel` | POST | bearer | Cancel a running job |
+| `/api/stop` | POST | bearer | Stop the background work |
+| `/api/config` | GET/PUT | bearer | Read and write the configuration |
+| `/api/pipeline/run` | POST | bearer | Run the maintenance pipeline |
+| `/api/dashboard` | GET | bearer | The activity dashboard |
+| `/api/pipeline/export` | GET | bearer | Export the corpus |
+| `/api/session` | POST | bearer | Exchange the token for a session cookie |
+| `/api/events` | GET (WS) | bearer | The event stream |
+| `/api/audio` | GET (WS) | bearer | The Python audio bridge |
+
+The service refuses to start without `ULTRON_TOKEN` (at least 32
+characters). The token is never logged. Every route except the two probes
+requires it — an unauthenticated service that exposes a search engine and a
+microphone is not a service, it is a leak. The browser flow exchanges the
+token for a cookie at `/api/session`, so the token does not end up in an
+access log.
+
+Start it with:
+
+```bash
+docker compose up -d server
 ```
 
-**Why the repository root is `Ultron/` and not `ultron/`:** the source lives in
-`ultron/` and the models in `models/`, and the model resolver looks for
-`../models` relative to the executable. Keeping both at the repository root
-means a fresh clone has the same shape as the author's working copy.
+The container publishes the port to the loopback interface only. A
+container that publishes `0.0.0.0:4760` exposes an authenticated API to
+the network.
+
+### The CLI — `scripts/ultron_cli.py`
+
+A thin, honest forwarder. Python performs no search, no recall, no
+ingestion and no synthesis; it adds authentication, JSON output and
+readable formatting.
+
+| Command | Description |
+|---|---|
+| `status` | The state of the launcher, the service and the bridge |
+| `doctor` | Diagnose the installation, step by step |
+| `stop` | Stop the application container and the bridge |
+| `search "<query>"` | A web search |
+| `recall "<query>"` | A search of the collected corpus |
+| `pipeline` | Run the corpus pipeline |
+| `run` | Run the full pipeline over a query list |
+| `export [path]` | Export the corpus |
+| `say "<text>"` | Synthesise and speak a text |
+
+Every command accepts `--json`, which prints the raw JSON answer instead of
+the formatted text. `--host` and `--port` override the defaults
+(`127.0.0.1:4760`).
+
+```bash
+python scripts/ultron_cli.py status
+python scripts/ultron_cli.py doctor
+python scripts/ultron_cli.py search "what is rust" --json
+```
+
+### The Web GUI — `web/`
+
+A TypeScript/Vite single-page client. The server exposes
+`ULTRON_WEB_DIR` for a built bundle, and `web/` currently holds the
+project scaffolding and the API type layer (`web/src/api/`).
+
+> **Status: not delivered.** The GUI is not yet a usable interface and is
+> not part of the accepted delivery. Do not treat the presence of `web/` as
+> a finished feature.
 
 ---
 
-## 4. Quick start
+## 5. Models
 
-### 4.1 Prerequisites
-
-| Requirement | Version | Notes |
-|---|---|---|
-| Rust | 1.85+ (edition 2024) | `rustup toolchain install stable` |
-| Visual Studio Build Tools | 2022, "Desktop development with C++" | Required by `sherpa-onnx-sys` and `piper-phonemize` |
-| CMake | 3.20+ | Required by `piper-phonemize` (espeak-ng) |
-| Network | one-off | Only to fetch the 444 MB of models |
-
-### 4.2 Fetch the offline models
-
-The models are **not** in the repository (444 MB, and one file exceeds the
-100 MB per-file limit of plain git). Fetch them once:
+Speech inference is local and needs two model sets. They are **not** in the
+repository and are fetched once by
+[`scripts/fetch-models.ps1`](scripts/fetch-models.ps1) into
+`<data>/models/{asr,tts}` — `<data>` being `ULTRON_HOME`, or `data/` in the
+repository by default.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\fetch-models.ps1
 ```
 
-| File | Size | Source |
-|---|---|---|
-| `models/asr/encoder.onnx` | 282.8 MB | `csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10` |
-| `models/asr/decoder.onnx` | 32.3 MB | same |
-| `models/asr/joiner.onnx` | 7.9 MB | same |
-| `models/asr/tokens.txt` | 191 KB | same |
-| `models/asr/bpe.model` | 465 KB | same |
-| `models/tts/vi_VN-vais1000-medium.onnx` | 61.7 MB | `csukuangfj/vits-piper-vi_VN-vais1000-medium` |
-| `models/tts/en_US-amy-low.onnx` | 61.6 MB | `csukuangfj/vits-piper-en_US-amy-low` |
-| `models/tts/*.json`, `tokens.txt` | ~11 KB | same |
+### ASR — English streaming Zipformer
 
-`curl.exe` is used on purpose — `Invoke-WebRequest` buffers whole files in
-memory and tends to stall on multi-hundred-megabyte downloads.
+Source: `csukuangfj/sherpa-onnx-streaming-zipformer-en-2023-06-26`
 
-### 4.3 Build
-
-```powershell
-cd ultron
-cargo build --release
-# -> ultron\target\release\ultron.exe
-```
-
-> **Note:** `piper-phonemize` needs espeak-ng data at build time. If the
-> first build fails with `ESPEAK_NG_DATA_PATH not defined`, build the sys
-> crate first so it downloads and unpacks the data:
->
-> ```powershell
-> cargo build -p piper-phonemize-sys
-> ```
-
-### 4.4 Run
-
-```powershell
-# Graphical interface
-.\target\release\ultron.exe
-
-# Command line
-.\target\release\ultron.exe --search "Rust là gì"
-.\target\release\ultron.exe --deep "So sánh Rust và C++ về hiệu năng"
-.\target\release\ultron.exe --speak "Xin chào ngài"
-.\target\release\ultron.exe --self-test
-.\target\release\ultron.exe --version
-```
-
-### 4.5 Package a distributable
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
-# -> dist\Ultron-0.1.0-win64.zip  (executable + models + SHA256)
-```
-
----
-
-## 5. Command line interface
-
-| Flag | Description |
+| File | Purpose |
 |---|---|
-| *(none)* | Launch the graphical interface |
-| `--search`, `-s` | Fast lookup; prints the answer and the citation list |
-| `--deep`, `-d` | Multi-round deep research; prints a structured report |
-| `--speak`, `-p` | Synthesise and play the text aloud |
-| `--self-test` | Run the 50-check automated suite and print the pass rate |
-| `--version`, `-V` | Print the version |
-| `--help`, `-h` | Print usage |
+| `asr/encoder.onnx` | The int8-quantised encoder |
+| `asr/decoder.onnx` | The int8-quantised decoder |
+| `asr/joiner.onnx` | The int8-quantised joiner |
+| `asr/tokens.txt` | The token vocabulary |
+| `asr/bpe.model` | The BPE model |
+
+The int8 quantisation is why the encoder is roughly 70 MB rather than the
+several hundred megabytes an fp32 Zipformer would need.
+
+### TTS — English Piper VITS
+
+Source: `csukuangfj/vits-piper-en_US-amy-low`
+
+| File | Purpose |
+|---|---|
+| `tts/en_US-amy-low.onnx` | The voice model |
+| `tts/en_US-amy-low.onnx.json` | The phoneme and speaker configuration |
+| `tts/en_tokens.txt` | The phoneme vocabulary |
+
+There is **one** voice. The previous build shipped a Vietnamese voice
+(`vi_VN-vais1000-medium`) and routed between two of them by looking for
+Vietnamese diacritics. That voice is not part of this release, and the
+routing is gone with it.
+
+`curl.exe` is used on purpose: `Invoke-WebRequest` buffers whole files in
+memory and tends to stall on large downloads.
 
 ---
 
-## 6. The graphical interface
+## 6. Running it
 
-Four tabs, rendered with `egui`/`eframe` and a bespoke Ultron theme.
+### Prerequisites
 
-### Console
-
-The main conversation surface. Type a question, press Enter, and Ultron
-answers with an inline citation list. A live microphone meter sits in the
-sidebar, so you can see that the wake word is listening.
-
-### Research
-
-The deep-research dossier: the original question, every sub-query that was
-issued, the thematic sections that were discovered, and the full source list
-with URLs.
-
-### Analysis
-
-Ultron's model of *you*. It records every request, classifies its intent,
-extracts keywords with TF-IDF, clusters them into interest groups, and shows
-the result as a summary plus a timeline. Notes typed here are remembered
-across restarts.
-
-### Settings
-
-Everything is tunable at runtime and persisted to
-`%APPDATA%\Ultron\config.json`:
-
-| Group | Setting | Default |
+| Requirement | Version | Notes |
 |---|---|---|
-| Wake | clap-to-wake on/off | on |
-| Wake | clap energy threshold | 0.15 |
-| Wake | double-clap window | 800 ms |
-| Wake | minimum burst length | 20 ms |
-| Wake | start minimised / background listening | off / on |
-| ASR | model directory, thread count, enable/disable | auto-detected |
-| TTS | voice directories, speed, volume, thread count | 1.0 speed |
-| Search | language (`vi`/`en`), max results, timeout | `vi`, 8, 15 s |
-| Search | deep research on/off, parallelism, rounds | off, 2, 1 |
-| Theme | accent hue, glow intensity, animated core | 350°, 0.7 |
-| Theme | scan lines, grid density, panel radius | on, 40 px, 4 |
-| Theme | light theme | off |
+| Python | 3.11+ (3.12 tested) | The launcher and the audio bridge |
+| Python packages | see `scripts/requirements.txt` | `sounddevice`, `numpy`, `websockets` |
+| Docker Desktop | running | The Rust service runs in a container |
+| Windows audio devices | input and output | Enumeration was verified; capture quality was not |
+| Network | one-off | To fetch the models, and for live web search |
 
-### The Ultron look
+### The audio bridge
 
-The interface is themed after the Marvel character: etched graphite panels,
-glowing crimson accents, a hexagonal **reactor core** that breathes with the
-animation phase, a slowly drifting holographic grid behind the panels, and
-CRT scan lines over the whole viewport. All of it is drawn with custom
-`egui::Painter` code — there are no image assets, so the theme recolours
-instantly when you move the accent-hue slider.
+The bridge is the only component that touches the microphone. It captures at
+the device's *native* sample rate in 100 ms chunks, sends them over the
+websocket, and plays the synthesised answer back.
 
----
-
-## 7. Configuration reference
-
-`%APPDATA%\Ultron\config.json` — created on first run.
-
-```jsonc
-{
-  "asr": {
-    "model_dir": "...\\Ultron\\models\\asr",
-    "num_threads": 2,
-    "enabled": true
-  },
-  "tts": {
-    "vi_model_dir": "...\\Ultron\\models\\tts\\vi",
-    "en_model_dir": "...\\Ultron\\models\\tts\\en",
-    "num_threads": 2,
-    "speed": 1.0,
-    "enabled": true,
-    "volume": 1.0
-  },
-  "search": {
-    "language": "vi",
-    "max_results": 8,
-    "timeout_secs": 15,
-    "deep_research": false,
-    "deep_parallelism": 2,
-    "deep_rounds": 1
-  },
-  "wake": {
-    "clap_to_wake": true,
-    "clap_threshold": 0.15,
-    "clap_window_ms": 800,
-    "clap_min_ms": 20,
-    "start_minimized": false,
-    "background_listening": true
-  },
-  "theme": {
-    "accent_hue": 350.0,
-    "glow_intensity": 0.7,
-    "animated_core": true,
-    "scanlines": true,
-    "grid_density": 40.0,
-    "panel_radius": 4.0,
-    "light_theme": false
-  },
-  "user_notes": [],
-  "interests": []
-}
+```bash
+python scripts/ultron_audio_bridge.py --host 127.0.0.1 --port 4760 --token <token>
 ```
 
-Model files are resolved by trying, in order:
+The stream is **bounded**. At most `MAX_FRAMES_PER_CHUNK` frames go out per
+message and a bounded queue sits in front of the socket, so a device that
+misbehaves — or a server that stops reading — becomes a counted drop rather
+than unbounded memory growth.
 
-1. the configured directory,
-2. `%LOCALAPPDATA%\Ultron\models\...`,
-3. `models/...` next to the executable,
-4. `../models/...` (development layout).
+### Verification
+
+The gate is [`scripts/verify.sh`](scripts/verify.sh). It runs, in order:
+
+1. the release build,
+2. the headless target check,
+3. the L1 unit tests,
+4. the audio protocol tests,
+5. the L2 behaviour tests,
+6. the self-test against a real database,
+7. the benchmarks.
+
+```bash
+scripts/verify.sh              # the offline gate
+scripts/verify.sh --online     # plus the corpus seeding and the live recall
+scripts/verify.sh --quick      # skip the release build and the self-test
+```
+
+The gate runs against a temporary data directory, so it never writes into
+your corpus or settings. The online half is **reported, not asserted**: the
+search engines throttle and block, and a gate that turns red because Bing
+rate-limited the runner is a gate people start ignoring.
+
+The offline gate has been run repeatedly and passes. The numbers are
+single-run baseline measurements, not release p95 or quality acceptance.
+Real clap detection, transcription accuracy and audible playback remain
+unverified and need the user.
 
 ---
 
-## 8. How each subsystem works
+## 7. Privacy
 
-### 8.1 Wake word — double clap
+* Speech recognition, synthesis, intent detection, retrieval and need
+  analysis are **entirely local**. Raw audio never leaves the machine.
+* **No raw audio is persisted by default.** The bridge holds the samples of
+  one chunk in memory and drops them. The only thing it writes to disk is a
+  metric summary — counters and timings, no audio and no text.
+* No telemetry, no analytics, no account, no crash reporting.
+* The only network traffic is the search request itself, sent to Bing,
+  Wikipedia, DuckDuckGo and Mojeek — the same destinations a browser would
+  contact for the same query. **Public search needs a network connection**;
+  without one, the forward direction fails and the corpus direction still
+  works.
+* The corpus lives in one SQLite file under the data directory and can be
+  deleted at any time.
+* The service is authenticated and binds to the loopback interface on the
+  host. The token is stored in the data directory and is never logged.
 
-**What:** the microphone RMS envelope is tracked continuously. A *clap* is a
-short burst of energy far above the rolling noise floor. Ultron fires when
-two such bursts land inside a refractory window.
+---
 
-**Why not a neural wake-word model?** A keyword spotter ("Hey Ultron") would
-add roughly 500 MB and require a fixed phrase. The requirement is a *rhythm*
-(two transients), not a *sound*, and an energy-envelope detector captures
-rhythm far more cheaply and with zero false-phrase risk. It also degrades
-gracefully: no model means no model to fail to load.
+## 8. Web GUI
 
-**How it works, precisely:**
+The Web GUI is a TypeScript/Vite single-page client under `web/`. The
+server can serve a built bundle from `ULTRON_WEB_DIR`.
 
-1. Each audio frame is reduced to a single RMS value.
+It is **not delivered**. The scaffolding and the API type layer are in
+place; the interface itself is not, and it has not been accepted. The
+checklist states plainly that the Web GUI has not been accepted.
+
+---
+
+## 9. Design decisions
+
+These are the reasons behind the current architecture. They are design
+rationale, not acceptance claims.
+
+### No LLM anywhere
+
+The brief forbids API keys and external AI agents. So the answers are
+*extractive*: real sentences, selected by ranking, with a source URL for
+every one of them. Nothing is generated, so nothing can be hallucinated.
+The cost is accepted openly — an extractive answer is less fluent than a
+generative one.
+
+### Energy-envelope clap detection
+
+The requirement is a *rhythm* (two transients), not a *sound*. A neural
+keyword spotter would add roughly 500 MB, require a fixed phrase, and
+introduce a model that can fail to load. An energy detector is a few dozen
+lines, costs nothing to load and degrades gracefully.
+
+The mechanism, in order:
+
+1. Each frame is reduced to a single RMS value.
 2. The noise floor is tracked with an asymmetric exponential filter — it
    falls quickly and rises slowly, so a sustained loud sound cannot inflate
    it.
@@ -343,304 +413,190 @@ gracefully: no model means no model to fail to load.
 4. Consecutive hit frames accumulate into a *burst*. When the energy drops
    again the burst is evaluated: if it lasted at least `clap_min_ms`, it
    counts as one clap.
-5. The first clap *arms* the detector. The second clap inside
-   `clap_window_ms` wakes Ultron. A `reported` flag guarantees one burst is
+5. The first clap *arms* the detector. The second clap inside the wake
+   window wakes the machine. A `reported` flag guarantees one burst is
    never counted twice — a 500 ms hand clap is one clap, not fifty.
 
-**Why the second clap is confirmed on the decaying frame:** the burst is only
-*known* to have ended when the energy falls. Reporting on the rising edge
+The second clap is confirmed on the *decaying* frame, because the burst is
+only known to have ended when the energy falls. Reporting on the rising edge
 would make every sustained sound look like a clap.
 
-### 8.2 Speech recognition — offline Vietnamese + English
+### An explicit voice state machine
 
-**What:** `sherpa-onnx` streaming transducer, a multilingual Zipformer
-trained on Arabic, English, Indonesian, Japanese, Russian, Thai, Vietnamese
-and Chinese. One model serves both languages.
+`IDLE → LISTENING → PROCESSING → SPEAKING → WAITING_FOR_CLAPS`, with three
+bounded clocks: the no-speech timeout, the utterance timeout and the
+playback timeout. The machine is pure — it never runs an ASR pass, a search
+or a synthesis, it only says *what should happen*. That separation is what
+makes the whole voice path testable without hardware.
 
-**Why sherpa-onnx?** It is the only mature offline ASR runtime that ships
-streaming Zipformer models with a permissive licence and no Python
-dependency. The model is int8-quantised, which is why the encoder is
-282.8 MB yet still runs comfortably on CPU.
+One rule is worth naming: while the machine is **SPEAKING**, incoming audio
+is not fed to the recogniser. A microphone picks the speaker straight back
+up, and without this rule Ultron would hear its own voice and answer
+itself, forever.
 
-**How it works:**
+### FTS5 + embedding hybrid recall
 
-1. `cpal` opens the default input device and delivers 16-bit / 32-bit float
-   frames at the device's native rate.
-2. Frames are downmixed to mono and resampled to 16 kHz.
-3. The recogniser consumes 200 ms chunks; `is_ready`/`decode` are polled so
-   that partial hypotheses can be shown live in the sidebar.
-4. Endpointing rules (`rule1`/`rule2`/`rule3`) decide where an utterance ends.
-5. The final transcript is fed to the NLU stage.
+BM25 and cosine similarity are not comparable scales, so they are not
+normalised and combined directly. Each channel produces a *ranking*, and the
+ranks are fused with Reciprocal Rank Fusion:
 
-**Where the language decision happens:** not in the ASR. The recogniser
-returns whatever it heard; `detect_language` then inspects the text for
-Vietnamese diacritics. This is deliberate — a single multilingual model
-avoids the accuracy cliff that comes from switching between two
-language-specific models, and the diacritic test is essentially 100 %
-accurate for the vi/en pair this assistant targets.
+\[
+\text{score}(u) \;=\; \frac{w_{\text{lex}}}{60 + \text{rank}_{\text{bm25}}(u)}
+\;+\; \frac{w_{\text{sem}}}{60 + \text{rank}_{\text{emb}}(u)}
+\]
 
-### 8.3 Language and intent detection
+The constant 60 is the standard RRF damping factor: it stops a top hit in
+one channel from completely burying a good hit in the other.
 
-**What:** `detect_language` counts Vietnamese diacritical characters
-(`ă â đ ê ô ơ ư` and every tone mark) against the total letter count and
-returns `"vi"` above a threshold, otherwise `"en"`.
+The **coverage gate** counts the query terms per page, weighted by each
+term's inverse document frequency. A page about inflation mentions
+"inflation" in one chunk and "methodology" in another, so no single chunk
+covers the query — but the page does. Without this gate, a corpus answers
+"inflation measurement methodology" with a page about quantum computing.
 
-`detect_intent` matches the lowercased text against a keyword table:
+**Degradation.** If the embedding model or the ONNX runtime is missing, the
+semantic channel is disabled, the lexical channel keeps working, and the
+service says so in its readiness probe. A missing model degrades a feature;
+it never crashes the app.
 
-| Intent | Trigger words (examples) |
+### Extractive synthesis and the two-step Wikipedia query
+
+With no LLM available, the only honest way to produce an answer is to quote
+and rank real sentences from real pages.
+
+Wikipedia is queried with `list=search` first and the *titles* are scored
+against the query's significant words, and only then are the extracts of the
+best-matching titles fetched. The obvious one-shot call
+(`generator=search&prop=extracts`) does a full-text search, which matches
+*anywhere in the article* — the query "compare Rust and C++ performance"
+returned an article on sexual orientation, because "compare" appears in it.
+
+### TF-IDF and cosine instead of embeddings, for need analysis
+
+The need profile is a statistical summary — counts, clusters, percentages —
+over one user's own request history. An embedding model would need a second
+ONNX file and a second runtime for what a few dozen lines of Rust do just as
+well on a small, highly repetitive vocabulary.
+
+### Rules for intent detection
+
+Nine intents and a fixed vocabulary: keyword rules are as accurate as a
+trained model, cost microseconds instead of milliseconds, are trivially
+inspectable, and never need retraining. A statistical classifier would only
+add a failure mode.
+
+### Anti-aliased resampling
+
+The microphone usually runs at 44.1 kHz or 48 kHz and the recogniser wants
+16 kHz. A naive decimation throws away three samples out of four without
+filtering first, and everything above 8 kHz then folds back into the speech
+band as a mirror image. The result is a transcript that looks plausible and
+is subtly wrong — which is much worse than a recogniser that fails loudly.
+
+So the signal is filtered **before** it is decimated, with a windowed-sinc
+low-pass whose cutoff is the lower of the two Nyquist limits, and the filter
+state is carried across blocks so a stream arriving in small pieces is
+resampled as if it had arrived in one.
+
+---
+
+## 10. Repository layout
+
+```
+Ultron/
+|-- ultron/                     <- the Rust crate
+|   |-- Cargo.toml
+|   |-- src/                    <- the modules listed in section 3
+|   |   |-- server.rs           <- the HTTP + WebSocket API
+|   |   |-- voice.rs            <- the voice state machine
+|   |   `-- bin/ultron-server.rs
+|   |-- tests/                  <- the L2 behaviour suite
+|   `-- examples/               <- the audio_worker protocol example
+|-- web/                        <- the Web GUI client (not delivered)
+|-- scripts/
+|   |-- ultron_launcher.py       <- the one-command launcher
+|   |-- ultron_audio_bridge.py  <- the continuous microphone bridge
+|   |-- ultron_cli.py           <- the command line interface
+|   |-- ultron_protocol.py      <- the binary frame format
+|   |-- ultron_client.py        <- the HTTP/WebSocket client
+|   |-- ultron_paths.py         <- the shared filesystem layout
+|   |-- ultron_lock.py          <- the single-instance locks
+|   |-- ultron_token.py         <- the runtime token
+|   |-- ultron_docker.py        <- the Docker Desktop control
+|   |-- fetch-models.ps1        <- downloads the models
+|   |-- verify.sh               <- the verification gate
+|   `-- build.sh                <- the containerised build
+|-- docs/
+|   |-- architecture.md          <- the canonical architectural map
+|   |-- audio-bridge-checklist.md <- the verified-vs-unverified status
+|   `-- benchmarks.md
+|-- data/                       <- the data directory (git-ignored)
+|   |-- models/{asr,tts}         <- the downloaded models
+|   `-- ultron.db                <- the corpus
+|-- Dockerfile
+|-- docker-compose.yml
+|-- LICENSE                     <- MIT
+`-- README.md
+```
+
+The data directory is `ULTRON_HOME` when it is set, and `data/` in the
+repository otherwise. It holds the database, the models, the runtime token,
+the lock files and the logs. It is not a build artefact — it is the user's
+data, and nothing in this repository clears or reseeds it.
+
+---
+
+## 11. Legacy desktop interface (optional)
+
+The first version of Ultron was a native Windows desktop application: a
+single Rust executable with an `egui`/`eframe` interface, capturing the
+microphone and playing audio directly through `cpal`, with a two-voice
+Piper setup and a multilingual Zipformer model.
+
+**That product is retired as the delivery vehicle.** The code is still in
+the tree and still compiles as an optional target, but:
+
+* it is **not** the current architecture and is not the supported entry
+  point;
+* the **Vietnamese voice is gone** — the English-only release ships
+  `en_US-amy-low` and nothing else;
+* the **multilingual Zipformer is gone** — the release ships the English
+  streaming Zipformer;
+* there is **no distributable ZIP** in the current delivery;
+* the `--self-test` check count of the old desktop build is a historical
+  number and is not the acceptance gate any more. The gate is
+  `scripts/verify.sh`.
+
+If you are looking for the historical design rationale — the clap
+detector, the extractive synthesis, the hybrid retrieval, the no-LLM
+argument, the privacy model — it is in section 9 above and in
+[docs/architecture.md](docs/architecture.md). Those explanations are the
+reason the current architecture looks the way it does.
+
+### The legacy desktop CLI, for reference
+
+The optional native build still exposes the original command line. These
+flags belong to the legacy target, not to the current delivery.
+
+| Flag | Description |
 |---|---|
-| `definition` | là gì, định nghĩa, define, what is |
-| `howto` | cách, hướng dẫn, how to, làm sao |
-| `compare` | so sánh, khác nhau, vs, compare, difference |
-| `news` | mới nhất, tin tức, latest, hôm nay |
-| `code` | code, viết, lập trình, function, compile |
-| `recommend` | nên, gợi ý, recommend, chọn, best |
-| `explain` | giải thích, tại sao, why |
-| `price` | giá, mua, price, cost, bao nhiêu |
-| `query` | *(fallback)* |
-
-**Why a rule table and not a classifier?** With nine intents and a fixed
-vocabulary, keyword rules are exactly as accurate as a trained model, cost
-microseconds instead of milliseconds, are trivially inspectable, and never
-need retraining. A statistical classifier would only add a failure mode.
-
-### 8.4 The independent search engine
-
-**The hard constraint:** no API key, and no external AI agent. So Ultron
-cannot call a commercial search API and cannot ask a hosted LLM to summarise.
-It has to *be* the search engine.
-
-**How it works:**
-
-1. **Concurrent fetch.** Several independent sources are queried in parallel:
-   - **Bing** HTML SERP (`www.bing.com/search`). The results are parsed from
-     the raw HTML; the opaque `bing.com/ck/a?u=a1<base64>` redirect URLs are
-     decoded by a small built-in base64 decoder to recover the real target.
-   - **Wikipedia** (vi and en) via the MediaWiki action API. It is queried in
-     two steps: first `list=search` to obtain candidate article titles, then
-     the extracts of only the best-matching titles.
-   - **DuckDuckGo** Instant Answer API for fact boxes.
-   - **Mojeek** as a fallback SERP when the others return too little.
-2. **Ranking.** `rank_results` deduplicates by normalised URL, scores every
-   result against the query with a stemmed term overlap (title hits weigh
-   double), and rejects unsafe results.
-3. **Page enrichment.** The top four results are fetched and their text
-   extracted.
-4. **Synthesis.** `synthesize` produces an extractive answer: the strongest
-   encyclopaedic snippet leads, then the most relevant sentences from the
-   fetched pages, then a bulleted citation list.
-5. **Citations.** Every claim is traceable to a URL. Nothing is generated, so
-   nothing can be hallucinated.
-
-**Why the two-step Wikipedia query is important.** The obvious call is
-`generator=search&prop=extracts`, which does a full-text search and returns
-extracts for every hit. The problem is that full-text search matches
-*anywhere in the article*, so the query *"So sánh Rust và C++ về hiệu năng"*
-returned the article on *sexual orientation* — because the Vietnamese word
-*"so sánh"* and the English *"compare"* both appear in it. Switching to
-`list=search` and then scoring the *titles* against the query's significant
-words fixes this completely.
-
-**Why `title_match_score` ignores stop words.** A query like *"So sánh Rust và
-C++"* contains only two content words. Scoring against the raw word list
-would let *"so"* and *"và"* dominate the score and match unrelated titles.
-The scorer therefore drops Vietnamese/English stop words and weights exact
-title-token matches above substring matches.
-
-**Why results are filtered before synthesis.** Search engines return
-everything from spam to adult content. Ultron drops results whose host or
-snippet matches a blocklist (`is_blocked`) so the assistant never reads
-such a page aloud, and drops sentences containing raw markup or leftover
-escape sequences.
-
-**Latency.** Because the engines run concurrently, response time is roughly
-the *slowest* engine, not the sum. A typical query answers in 3–4 seconds;
-a deep-research report (2 rounds, ~15 sub-queries, 15+ sources) in ~17
-seconds.
-
-### 8.5 Deep research
-
-**What:** a multi-round fan-out that goes beyond a single query.
-
-**How it works:**
-
-1. **Round 0** — the user's question, run through the normal pipeline.
-2. **Derived queries** — `derive_queries` strips the question marker
-   (*"là gì"*, *"what is"*, *"so sánh"*, …) to recover the bare topic, and
-   adds the titles of high-scoring results as facets. Only titles that
-   actually match the query are used, so the fan-out cannot drift.
-3. **Angles** — four additional angles are appended (*"lợi ích và hạn chế"*,
-   *"ví dụ thực tế"*, *"so sánh các lựa chọn"*, *"xu hướng mới nhất"* for
-   Vietnamese; the English equivalents otherwise).
-4. **Parallel execution** — sub-queries are dispatched in chunks of
-   `deep_parallelism` via `tokio::spawn`.
-5. **Round 1+** — `derive_follow_ups` mines titles from the results of the
-   previous round to form new queries, then the cycle repeats up to
-   `deep_rounds`.
-6. **Evidence clustering** — sentences from the fetched pages are scored
-   against the question and grouped by source host into thematic sections.
-7. **Report** — a summary, the thematic sections, every sub-query that was
-   issued, and the full source list with timings.
-
-**Why it is fan-out and not a chain:** a chain (read this, then search that)
-is serial and slow. Fan-out explores several facets of the question at once,
-and the rounds then *feed each other* — that is the hybrid that makes it
-both broad and coherent.
-
-**Why extractive rather than abstractive:** with no LLM available, the only
-honest way to produce a report is to quote and rank real sentences from real
-pages. Every sentence in a Ultron report has a source.
-
-### 8.6 Need analysis ("phân tích nhu cầu")
-
-**What:** Ultron builds a persistent model of what its user actually wants.
-
-**How it works:**
-
-1. Every request is recorded with its timestamp, detected language, intent
-   and extracted keywords.
-2. Keywords are extracted with a TF-IDF-style scorer over the request
-   history, so a word that appears in every request stops being informative.
-3. Requests are clustered by **cosine similarity** over their keyword bags.
-4. Each cluster becomes an `InterestCluster`: a label, its top keywords, how
-   many requests it covers, and its share of the total.
-5. The dominant intent is reported alongside the clusters.
-6. Notes typed by the user are stored separately and survive restarts.
-
-**Why TF-IDF and cosine instead of an embedding model:** an embedding model
-would need a sentence-transformer ONNX file and a second runtime. TF-IDF with
-cosine similarity is a few dozen lines of Rust, has no model to download, and
-on a corpus of one user's requests it performs just as well — the vocabulary
-is small and highly repetitive, which is exactly the regime where TF-IDF
-shines.
-
-**Why no LLM is needed here either:** the output is a statistical summary
-(counts, clusters, percentages), not prose. Producing it with an LLM would
-add cost, latency, and hallucination risk for no benefit.
-
-### 8.7 Speech synthesis
-
-**What:** offline neural TTS with automatic Vietnamese/English voice routing.
-
-**How it works:**
-
-1. `Voice::detect` inspects the text for Vietnamese diacritics and picks
-   `vi_VN-vais1000-medium` or `en_US-amy-low`.
-2. `normalise_for_speech` strips markdown: emphasis markers, code fences,
-   heading marks, and the URL part of `[label](url)` links — while keeping
-   the label, which is what should actually be spoken.
-3. The text is phonemised with `piper-phonemize` (espeak-ng) and passed to
-   the Piper VITS ONNX model through `sherpa-onnx`'s offline TTS wrapper.
-4. The generated waveform is resampled to the output device's rate and
-   played through `cpal`.
-
-**Why two separate voices instead of one multilingual model:** the two Piper
-voices are small (61 MB each), high quality, and each is *native* to its
-language. A single multilingual TTS is either larger, lower quality per
-language, or both. Language detection is reliable enough here that a routing
-error is essentially impossible.
-
-**Why the markdown stripper keeps link labels:** a spoken answer that says
-*"see https://example.com"* is unusable. Replacing it with *"see the link
-label"* is what a human would do.
-
-### 8.8 The Ultron interface
-
-The theme is computed from a single hue value, so the whole interface
-recolours instantly.
-
-* **Reactor core** — a hexagonal emblem with a breathing glow, drawn with
-  `Painter::convex_polygon` and layered circles. It is the logo, the
-  listening indicator and the empty-state illustration.
-* **Holographic grid** — a slowly drifting line grid behind the panels,
-  offset by the animation phase.
-* **Scan lines** — horizontal CRT lines at low alpha over the viewport.
-* **Panels** — graphite fills with 1 px crimson-tinted borders and a small
-  corner radius.
-
-Everything is vector drawing. There are no image files, no icon fonts and no
-theme assets to ship.
-
----
-## 9. Design decisions and trade-offs
-
-| Decision | Rationale | Cost accepted |
-|---|---|---|
-| No LLM anywhere | The brief forbids API keys and external AI agents | Answers are extractive, not conversational |
-| Single multilingual ASR model | Avoids the accuracy cliff of per-language models | 282.8 MB encoder |
-| Energy-envelope clap detection | A rhythm detector is far lighter than a neural keyword spotter | Does not detect a spoken wake word |
-| Extractive synthesis | Every sentence is traceable; nothing can be hallucinated | Less fluent than a generative answer |
-| TF-IDF + cosine clustering | No second model to download; ideal for a small personal corpus | Loses semantic similarity that embeddings would catch |
-| Wikipedia via `list=search` then title scoring | Full-text search returns topically unrelated articles | One extra HTTP round trip |
-| Rules for intent detection | Exact for a nine-intent table, inspectable, instant | Does not generalise past the keyword list |
-| Custom vector painters | No image assets, instant live theming | More code than loading a PNG sprite sheet |
-| Models fetched by script | Keeps the repository small and clonable | A one-off 444 MB download |
+| `--search`, `-s` | A live web search, printed with its citations |
+| `--deep`, `-d` | A multi-round deep research report |
+| `--speak`, `-t` | Synthesise and play a text |
+| `--recall`, `-r` | Search the collected corpus |
+| `--self-test` | Run the self-test against a real database |
+| `--bench` | Run the local benchmarks |
+| `--seed-corpus` | Seed the corpus from a query list |
+| `--stats` | Print the corpus statistics |
+| `--dump` | Dump the database |
+| `--data-dir`, `--db` | Override the data directory or the database path |
+| `--version`, `-V` | Print the version |
 
 ---
 
-## 10. Testing
-
-Ultron ships with an automated self-test that exercises the pure logic, the
-parsers, the ranker, the synthesiser, the detector and the live network
-path:
-
-```powershell
-.\target\release\ultron.exe --self-test
-```
-
-```
-[logic]         language detection, intent detection, keyword extraction, cosine
-[parsers]       Bing HTML parsing, redirect decoding, entity decoding, tag stripping
-[ranking]       relevance ranking, URL dedup, URL normalisation
-[synthesiser]   answer composition, sentence splitting, truncation
-[research]      query derivation, research angles
-[profile]       need profile counts, clusters, summary
-[clap detector] single clap rejected, double clap accepted, background noise ignored
-[audio]         resampling, mono downmix
-[tts]           markdown normalisation, voice selection
-[theme]         palette computation
-[models]        ASR and TTS model presence
-[network]       live search against Bing, Wikipedia and DuckDuckGo
-
-=================================================
-  RESULT: 50/50 checks passed (100.0%)
-=================================================
-```
-
-The suite exits with a non-zero status if any check fails, so it can be used
-directly in CI.
-
----
-
-## 11. Privacy
-
-* Speech recognition, synthesis, intent detection and need analysis are
-  **entirely local**. Raw audio never leaves the machine.
-* The only network traffic is the search request itself, sent to Bing,
-  Wikipedia, DuckDuckGo and Mojeek — the same destinations a browser would
-  contact for the same query.
-* Ultron has no account system, no analytics and no telemetry.
-* The need profile and your notes are stored in a plain JSON file under
-  `%APPDATA%\Ultron\` and can be deleted at any time.
-
----
-
-## 12. Building a release
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1
-```
-
-This produces `dist/Ultron-0.1.0-win64/` containing the executable, the
-models, the model-fetch script and the documentation, plus a ZIP and a
-SHA-256 checksum file.
-
----
-
-## 13. Licence
+## 12. Licence
 
 MIT — see [LICENSE](LICENSE).
 
 The model files are downloaded separately and carry their own licences
-(sherpa-onnx / k2-fsa models and the Piper voice models).
-
+(the sherpa-onnx / k2-fsa ASR models and the Piper voice models).
