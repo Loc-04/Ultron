@@ -59,21 +59,21 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, Path, Query, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use tokio::sync::{broadcast, Mutex, RwLock, Semaphore};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast};
 
 use crate::config::Config;
 use crate::search::{SearchEngine, SearchOptions};
@@ -255,9 +255,7 @@ impl ServiceConfig {
     pub fn from_env() -> anyhow::Result<Self> {
         let token = std::env::var(TOKEN_ENV).unwrap_or_default();
         if token.trim().is_empty() {
-            anyhow::bail!(
-                "{TOKEN_ENV} is not set: the service refuses to start without a token"
-            );
+            anyhow::bail!("{TOKEN_ENV} is not set: the service refuses to start without a token");
         }
         if token.chars().count() < MIN_TOKEN_LEN {
             anyhow::bail!(
@@ -362,7 +360,7 @@ pub struct AppState {
 }
 
 /// The status of the voice subsystem.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct VoiceStatus {
     /// Whether the ASR model was loaded.
     pub asr_ready: bool,
@@ -372,6 +370,17 @@ pub struct VoiceStatus {
     pub asr_error: Option<String>,
     /// Why the TTS model is not ready.
     pub tts_error: Option<String>,
+}
+
+impl Default for VoiceStatus {
+    fn default() -> Self {
+        Self {
+            asr_ready: false,
+            tts_ready: false,
+            asr_error: Some("ASR readiness has not been checked yet".into()),
+            tts_error: Some("TTS readiness has not been checked yet".into()),
+        }
+    }
 }
 
 impl VoiceStatus {
@@ -432,25 +441,17 @@ impl AppState {
     /// Fails with `429` when every job slot is taken: the queue is finite on
     /// purpose, so a burst of requests cannot spawn an unbounded number of
     /// searches.
-    pub async fn start_job(
-        &self,
-        kind: &'static str,
-        query: Option<String>,
-    ) -> ApiResult<Job> {
+    pub async fn start_job(&self, kind: &'static str, query: Option<String>) -> ApiResult<Job> {
         if self.stopping.load(Ordering::Relaxed) {
             return Err(ApiError::unavailable("the service is stopping"));
         }
 
         // Take a slot *before* doing any work.
-        let permit = self
-            .job_slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| {
-                ApiError::too_many_requests(format!(
-                    "at most {MAX_CONCURRENT_JOBS} jobs may run at the same time"
-                ))
-            })?;
+        let permit = self.job_slots.clone().try_acquire_owned().map_err(|_| {
+            ApiError::too_many_requests(format!(
+                "at most {MAX_CONCURRENT_JOBS} jobs may run at the same time"
+            ))
+        })?;
 
         let counter = self.job_counter.fetch_add(1, Ordering::Relaxed);
         let request_id = format!("job-{counter}-{}", &uuid_like(counter));
@@ -503,8 +504,9 @@ impl AppState {
 
     /// Forget a finished job.
     pub async fn finish_job(&self, request_id: &str) {
-        self.jobs.lock().await.remove(request_id);
-        self.release_slot();
+        if self.jobs.lock().await.remove(request_id).is_some() {
+            self.release_slot();
+        }
     }
 }
 
@@ -634,6 +636,10 @@ pub async fn auth_middleware(
     // A bearer token is accepted everywhere.
     if let Some(token) = bearer_token(&headers) {
         if constant_time_eq(token, &state.config.token) {
+            if !origin_matches_host(&headers) {
+                return ApiError::forbidden("the request origin does not match the host of this service")
+                    .into_response();
+            }
             return next.run(request).await;
         }
         return ApiError::unauthorized("the bearer token is not valid").into_response();
@@ -653,8 +659,43 @@ pub async fn auth_middleware(
         return next.run(request).await;
     }
 
-    ApiError::unauthorized("this endpoint needs a bearer token or a session cookie")
-        .into_response()
+    ApiError::unauthorized("this endpoint needs a bearer token or a session cookie").into_response()
+}
+
+/// Normalize extractor and handler errors into the same JSON envelope.
+/// Identifiers are server-generated and never contain credentials or query text.
+async fn response_envelope(request: axum::extract::Request, next: Next) -> Response {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let request_id = format!("req-{}", uuid_like(COUNTER.fetch_add(1, Ordering::Relaxed)));
+    let response = next.run(request).await;
+    let (mut parts, body) = response.into_parts();
+    parts.headers.insert(
+        "x-request-id",
+        HeaderValue::from_str(&request_id).expect("generated request identifier is ASCII"),
+    );
+    if parts.status.is_client_error() || parts.status.is_server_error() {
+        let bytes = axum::body::to_bytes(body, 65_536).await.unwrap_or_default();
+        let mut payload = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| json!({}));
+        if !payload.get("error").is_some_and(Value::is_object) {
+            payload = json!({"error": {
+                "code": match parts.status {
+                    StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+                    StatusCode::UNPROCESSABLE_ENTITY | StatusCode::BAD_REQUEST => "bad_request",
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported_media_type",
+                    _ => "request_failed",
+                },
+                "message": parts.status.canonical_reason().unwrap_or("request failed"),
+            }});
+        }
+        payload["error"]["request_id"] = json!(request_id);
+        parts.headers.remove(header::CONTENT_LENGTH);
+        parts.headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        return Response::from_parts(parts, axum::body::Body::from(payload.to_string()));
+    }
+    Response::from_parts(parts, body)
 }
 
 /// Whether the path is served without authentication.
@@ -723,6 +764,21 @@ pub struct SearchHit {
     pub score: f32,
 }
 
+/// Shared answer contract used by HTTP and the voice pipeline.
+#[derive(Debug, Clone, Serialize)]
+pub struct SearchResponse {
+    pub query: String,
+    pub answer: String,
+    pub citations: Vec<SearchHit>,
+    pub evidence: Vec<crate::search::Evidence>,
+    pub sub_queries: Vec<String>,
+    pub elapsed_ms: u128,
+    pub engines_used: Vec<String>,
+    pub engines_failed: Vec<String>,
+    pub stored_units: usize,
+    pub offline: bool,
+}
+
 /// A corpus hit, in the shape the browser expects.
 #[derive(Debug, Clone, Serialize)]
 pub struct RecallHit {
@@ -778,6 +834,8 @@ pub async fn ready(State(state): State<Arc<AppState>>) -> Json<Value> {
             "ready": voice.ready(),
             "asr_ready": voice.asr_ready,
             "tts_ready": voice.tts_ready,
+            "asr_error": voice.asr_error,
+            "tts_error": voice.tts_error,
         },
         "stopping": state.stopping.load(Ordering::Relaxed),
     }))
@@ -862,6 +920,27 @@ pub async fn search(
     }
 }
 
+/// Drop all owned downstream futures promptly when the job is cancelled.
+async fn cancellable<T>(
+    cancelled: &AtomicBool,
+    work: impl std::future::Future<Output = T>,
+) -> ApiResult<T> {
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::conflict("the search was cancelled"));
+    }
+    tokio::select! {
+        biased;
+        _ = async {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tick.tick().await;
+                if cancelled.load(Ordering::Relaxed) { break; }
+            }
+        } => Err(ApiError::conflict("the search was cancelled")),
+        result = work => Ok(result),
+    }
+}
+
 /// The forward search itself.
 async fn search_inner(
     state: &Arc<AppState>,
@@ -869,9 +948,7 @@ async fn search_inner(
     cancelled: &Arc<AtomicBool>,
 ) -> ApiResult<Value> {
     let engine = state.engine.read().await.clone();
-    let answer = engine
-        .search(query)
-        .await
+    let answer = cancellable(cancelled, engine.search(query)).await?
         .map_err(|error| ApiError::internal(format!("the search failed: {error}")))?;
 
     if cancelled.load(Ordering::Relaxed) {
@@ -883,23 +960,28 @@ async fn search_inner(
     let answer_for_db = answer.clone();
     let db = state.db.clone();
     let query_for_db = query.to_string();
+    let cancelled_for_db = cancelled.clone();
     let stored = tokio::task::spawn_blocking(move || {
-        let mut guard = db.blocking_lock();
-        crate::ingest::ingest_answer(&guard, &query_for_db, &answer_for_db)
+        let guard = db.blocking_lock();
+        if cancelled_for_db.load(Ordering::Relaxed) {
+            anyhow::bail!("the search was cancelled before storage");
+        }
+        let transaction = guard.unchecked_transaction()?;
+        let report = crate::ingest::ingest_answer(&transaction, &query_for_db, &answer_for_db)?;
+        if cancelled_for_db.load(Ordering::Relaxed) {
+            anyhow::bail!("the search was cancelled during storage");
+        }
+        transaction.commit()?;
+        Ok(report)
     })
     .await
     .map_err(|error| ApiError::internal(format!("the storage task failed: {error}")))?;
 
-    let stored = match stored {
-        Ok(report) => Some(report),
-        Err(error) => {
-            state.emit(json!({
-                "type": "warning",
-                "message": format!("the storage task failed: {error}"),
-            }));
-            None
-        }
-    };
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(ApiError::conflict("the search was cancelled"));
+    }
+    let stored = stored
+        .map_err(|error| ApiError::internal(format!("the storage task failed: {error}")))?;
 
     let citations: Vec<SearchHit> = answer
         .citations
@@ -913,7 +995,7 @@ async fn search_inner(
         })
         .collect();
 
-    let stored_units = stored.as_ref().map(|s| s.report.inserted).unwrap_or(0);
+    let stored_units = stored.report.inserted;
 
     state.emit(json!({
         "type": "search",
@@ -923,17 +1005,18 @@ async fn search_inner(
         "stored_units": stored_units,
     }));
 
-    Ok(json!({
-        "query": query,
-        "answer": answer.text,
-        "citations": citations,
-        "sub_queries": answer.sub_queries,
-        "elapsed_ms": answer.elapsed_ms,
-        "engines_used": answer.engines_used,
-        "engines_failed": answer.engines_failed,
-        "stored_units": stored_units,
-        "offline": false,
-    }))
+    serde_json::to_value(SearchResponse {
+        query: query.to_string(),
+        answer: answer.text,
+        citations,
+        evidence: answer.evidence,
+        sub_queries: answer.sub_queries,
+        elapsed_ms: answer.elapsed_ms,
+        engines_used: answer.engines_used,
+        engines_failed: answer.engines_failed,
+        stored_units,
+        offline: false,
+    }).map_err(|error| ApiError::internal(format!("the answer could not be encoded: {error}")))
 }
 
 /// `POST /api/recall` — a reverse search over the corpus.
@@ -945,8 +1028,14 @@ pub async fn recall(
     if query.is_empty() {
         return Err(ApiError::bad_request("the query must not be empty"));
     }
+    if query.chars().count() > 2_000 {
+        return Err(ApiError::bad_request("the query is too long"));
+    }
     let limit = request.limit.unwrap_or(20).clamp(1, 200);
-    recall_inner(&state, &query, limit).await.map(Json)
+    let job = state.start_job("recall", Some(query.clone())).await?;
+    let outcome = recall_inner(&state, &query, limit).await;
+    state.finish_job(&job.request_id).await;
+    outcome.map(Json)
 }
 
 /// The recall itself.
@@ -1016,11 +1105,13 @@ pub async fn cancel(
 
 /// `POST /api/stop` — ask the service to stop accepting work.
 ///
-/// The service does not kill itself: the supervisor owns the process
-/// lifetime. What it does is refuse new jobs and tell the listeners that
-/// the service is going away, so a browser can close its sockets cleanly.
+/// Refuse new jobs, cancel active work and notify clients. The listener
+/// then closes through the server's graceful-shutdown signal.
 pub async fn stop(State(state): State<Arc<AppState>>) -> Json<Value> {
     state.stopping.store(true, Ordering::Relaxed);
+    for job in state.jobs.lock().await.values() {
+        job.cancelled.store(true, Ordering::Relaxed);
+    }
     state.emit(json!({"type": "stopping"}));
     Json(json!({
         "stopping": true,
@@ -1105,8 +1196,9 @@ pub async fn put_config(
     }
 
     let snapshot = settings.clone();
-    save_config(&snapshot)
-        .map_err(|error| ApiError::internal(format!("the configuration could not be saved: {error}")))?;
+    save_config(&snapshot).map_err(|error| {
+        ApiError::internal(format!("the configuration could not be saved: {error}"))
+    })?;
 
     // The search engine picks up the new options without a restart.
     {
@@ -1234,13 +1326,14 @@ pub async fn session(
         ));
     }
 
-    let mut cookie = format!("{SESSION_COOKIE}={}", urlencoding::encode(&state.config.token));
+    let mut cookie = format!(
+        "{SESSION_COOKIE}={}",
+        urlencoding::encode(&state.config.token)
+    );
     cookie.push_str("; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400");
     let mut response = Json(json!({"ok": true})).into_response();
     if let Ok(value) = HeaderValue::from_str(&cookie) {
-        response
-            .headers_mut()
-            .insert(header::SET_COOKIE, value);
+        response.headers_mut().insert(header::SET_COOKIE, value);
     }
     Ok(response)
 }
@@ -1254,21 +1347,21 @@ pub async fn session(
 /// The browser connects with the session cookie; the stream carries the
 /// service-wide events. The stream detects a closed listener (a browser
 /// tab that was closed) and drops the subscription instead of spinning.
-pub async fn events_ws(
-    State(state): State<Arc<AppState>>,
-    ws: WebSocketUpgrade,
-) -> Response {
+pub async fn events_ws(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) -> Response {
     ws.on_upgrade(move |socket| events_stream(state, socket))
 }
 
 /// The event stream itself.
 async fn events_stream(state: Arc<AppState>, mut socket: WebSocket) {
     let mut receiver = state.events.subscribe();
+    let mut shutdown_tick = tokio::time::interval(Duration::from_millis(20));
 
     // The first message tells the browser the stream is open.
     if socket
         .send(Message::Text(
-            json!({"type": "hello", "version": crate::VERSION}).to_string().into(),
+            json!({"type": "hello", "version": crate::VERSION})
+                .to_string()
+                .into(),
         ))
         .await
         .is_err()
@@ -1278,6 +1371,12 @@ async fn events_stream(state: Arc<AppState>, mut socket: WebSocket) {
 
     loop {
         tokio::select! {
+            _ = shutdown_tick.tick() => {
+                if state.stopping.load(Ordering::Relaxed) {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+            }
             event = receiver.recv() => {
                 match event {
                     Ok(value) => {
@@ -1352,12 +1451,21 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
     let mut machine = VoiceMachine::new(config);
     let mut configured = false;
     let mut playback_id: Option<String> = None;
+    let mut voice_tick = tokio::time::interval(Duration::from_millis(250));
+    let mut shutdown_tick = tokio::time::interval(Duration::from_millis(20));
 
     loop {
         let incoming = tokio::select! {
+            _ = shutdown_tick.tick() => {
+                if state.stopping.load(Ordering::Relaxed) {
+                    let _ = socket.send(Message::Close(None)).await;
+                    return;
+                }
+                continue;
+            }
             message = socket.recv() => message,
             // A periodic tick drives the no-speech and playback timeouts.
-            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+            _ = voice_tick.tick() => {
                 match machine.on_tick(250) {
                     VoiceAction::NoSpeech => {
                         let event = json!({"type": "state", "state": VoiceState::WaitingForClaps.as_str()});
@@ -1389,7 +1497,11 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
             Ok(Message::Text(text)) => {
                 let Ok(value) = serde_json::from_str::<Value>(&text) else {
                     let error = json!({"type": "error", "message": "the message is not JSON"});
-                    if socket.send(Message::Text(error.to_string().into())).await.is_err() {
+                    if socket
+                        .send(Message::Text(error.to_string().into()))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     continue;
@@ -1401,7 +1513,11 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                             Ok(configure) => configure,
                             Err(error) => {
                                 let reply = json!({"type": "error", "message": error.to_string()});
-                                if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                                if socket
+                                    .send(Message::Text(reply.to_string().into()))
+                                    .await
+                                    .is_err()
+                                {
                                     return;
                                 }
                                 continue;
@@ -1411,7 +1527,11 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                             .contains(&configure.sample_rate)
                         {
                             let reply = json!({"type": "error", "message": "the sample rate is not supported"});
-                            if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                            if socket
+                                .send(Message::Text(reply.to_string().into()))
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                             continue;
@@ -1422,13 +1542,17 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                             "sample_rate": configure.sample_rate,
                             "asr_sample_rate": crate::voice::ASR_SAMPLE_RATE,
                         });
-                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        if socket
+                            .send(Message::Text(reply.to_string().into()))
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
                     Some("playback_done") => {
-                        let done: PlaybackDone = serde_json::from_value(value)
-                            .unwrap_or(PlaybackDone {
+                        let done: PlaybackDone =
+                            serde_json::from_value(value).unwrap_or(PlaybackDone {
                                 kind: "playback_done".into(),
                                 playback_id: String::new(),
                             });
@@ -1439,7 +1563,11 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                                 "type": "state",
                                 "state": VoiceState::WaitingForClaps.as_str(),
                             });
-                            if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+                            if socket
+                                .send(Message::Text(event.to_string().into()))
+                                .await
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -1447,13 +1575,21 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                     Some("stop") => {
                         machine.reset_utterance();
                         let event = json!({"type": "state", "state": VoiceState::Idle.as_str()});
-                        if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+                        if socket
+                            .send(Message::Text(event.to_string().into()))
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
                     _ => {
                         let reply = json!({"type": "error", "message": "unknown message type"});
-                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        if socket
+                            .send(Message::Text(reply.to_string().into()))
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -1462,7 +1598,11 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
             Ok(Message::Binary(bytes)) => {
                 if !configured {
                     let reply = json!({"type": "error", "message": "send the configuration first"});
-                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                    if socket
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     continue;
@@ -1472,7 +1612,11 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                     Ok(parsed) => parsed,
                     Err(error) => {
                         let reply = json!({"type": "error", "message": error.to_string()});
-                        if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                        if socket
+                            .send(Message::Text(reply.to_string().into()))
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                         continue;
@@ -1487,7 +1631,11 @@ async fn audio_stream(state: Arc<AppState>, mut socket: WebSocket) {
                         "message": "the frame sequence is not contiguous",
                         "seq": header.seq,
                     });
-                    if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
+                    if socket
+                        .send(Message::Text(reply.to_string().into()))
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                     continue;
@@ -1523,7 +1671,11 @@ async fn handle_voice_action(
                 "type": "state",
                 "state": VoiceState::Listening.as_str(),
             });
-            if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+            if socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .is_err()
+            {
                 return;
             }
         }
@@ -1536,18 +1688,36 @@ async fn handle_voice_action(
                 "type": "state",
                 "state": VoiceState::Processing.as_str(),
             });
-            if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+            if socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .is_err()
+            {
                 return;
             }
             let text = run_asr(state, &audio, rate).await;
             match text {
                 Ok(text) => {
                     let action = machine.complete_utterance(&text);
-                    Box::pin(handle_voice_action(state, socket, machine, playback_id, action)).await;
+                    Box::pin(handle_voice_action(
+                        state,
+                        socket,
+                        machine,
+                        playback_id,
+                        action,
+                    ))
+                    .await;
                 }
                 Err(error) => {
                     let action = machine.fail_utterance(&error);
-                    Box::pin(handle_voice_action(state, socket, machine, playback_id, action)).await;
+                    Box::pin(handle_voice_action(
+                        state,
+                        socket,
+                        machine,
+                        playback_id,
+                        action,
+                    ))
+                    .await;
                 }
             }
         }
@@ -1557,7 +1727,11 @@ async fn handle_voice_action(
                 "state": VoiceState::Processing.as_str(),
                 "text": text,
             });
-            if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+            if socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .is_err()
+            {
                 return;
             }
 
@@ -1566,7 +1740,14 @@ async fn handle_voice_action(
                 Ok(answer) => answer,
                 Err(error) => {
                     let action = machine.fail_utterance(&error);
-                    Box::pin(handle_voice_action(state, socket, machine, playback_id, action)).await;
+                    Box::pin(handle_voice_action(
+                        state,
+                        socket,
+                        machine,
+                        playback_id,
+                        action,
+                    ))
+                    .await;
                     return;
                 }
             };
@@ -1575,7 +1756,14 @@ async fn handle_voice_action(
                 Ok(speech) => speech,
                 Err(error) => {
                     let action = machine.fail_utterance(&error);
-                    Box::pin(handle_voice_action(state, socket, machine, playback_id, action)).await;
+                    Box::pin(handle_voice_action(
+                        state,
+                        socket,
+                        machine,
+                        playback_id,
+                        action,
+                    ))
+                    .await;
                     return;
                 }
             };
@@ -1593,7 +1781,10 @@ async fn handle_voice_action(
                 "type": "state",
                 "state": VoiceState::Speaking.as_str(),
             });
-            socket.send(Message::Text(event.to_string().into())).await.ok();
+            socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .ok();
         }
         VoiceAction::NoSpeech => {
             state.emit(json!({"type": "no_speech"}));
@@ -1602,12 +1793,19 @@ async fn handle_voice_action(
                 "state": VoiceState::WaitingForClaps.as_str(),
                 "reason": "no_speech",
             });
-            socket.send(Message::Text(event.to_string().into())).await.ok();
+            socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .ok();
         }
         VoiceAction::PlaybackDone => {
             if let Some(id) = playback_id.take() {
                 let event = json!({"type": "playback_finished", "playback_id": id});
-                if socket.send(Message::Text(event.to_string().into())).await.is_err() {
+                if socket
+                    .send(Message::Text(event.to_string().into()))
+                    .await
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -1615,7 +1813,10 @@ async fn handle_voice_action(
                 "type": "state",
                 "state": VoiceState::WaitingForClaps.as_str(),
             });
-            socket.send(Message::Text(event.to_string().into())).await.ok();
+            socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .ok();
         }
         VoiceAction::Failed { reason } => {
             state.emit(json!({"type": "voice_error", "message": reason}));
@@ -1624,7 +1825,10 @@ async fn handle_voice_action(
                 "state": VoiceState::WaitingForClaps.as_str(),
                 "reason": reason,
             });
-            socket.send(Message::Text(event.to_string().into())).await.ok();
+            socket
+                .send(Message::Text(event.to_string().into()))
+                .await
+                .ok();
         }
     }
 }
@@ -1684,26 +1888,18 @@ fn load_recognizer(settings: &Config) -> Result<crate::audio::Recognizer, String
 
 /// The answer to a spoken question.
 async fn pipeline_answer(state: &Arc<AppState>, text: &str) -> Result<String, String> {
-    let engine = state.engine.read().await.clone();
-    let answer = engine
-        .search(text)
+    let job = state
+        .start_job("voice-search", Some(text.to_string()))
         .await
-        .map_err(|error| format!("the search failed: {error}"))?;
-
-    // The answer is stored in the corpus, like every other search.
-    let answer_for_db = answer.clone();
-    let db = state.db.clone();
-    let query = text.to_string();
-    let _ = tokio::task::spawn_blocking(move || {
-        let mut guard = db.blocking_lock();
-        crate::ingest::ingest_answer(&guard, &query, &answer_for_db)
-    })
-    .await;
-
-    if answer.text.trim().is_empty() {
+        .map_err(|error| error.message)?;
+    let result = search_inner(state, text, &job.cancelled).await;
+    state.finish_job(&job.request_id).await;
+    let value = result.map_err(|error| error.message)?;
+    let answer = value["answer"].as_str().unwrap_or_default();
+    if answer.trim().is_empty() {
         return Err("the search produced no answer".into());
     }
-    Ok(answer.text)
+    Ok(answer.to_string())
 }
 
 /// Synthesise the answer.
@@ -1755,7 +1951,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/session", post(session))
         .route("/api/events", get(events_ws))
         .route("/api/audio", get(audio_ws))
-        .layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
 
     Router::new()
         .merge(api)
@@ -1765,6 +1964,7 @@ pub fn router(state: Arc<AppState>) -> Router {
                 Json(json!({"error": {"code": "not_found", "message": "no such endpoint"}})),
             )
         })
+        .layer(middleware::from_fn(response_envelope))
         .with_state(state)
 }
 
@@ -1775,11 +1975,21 @@ pub async fn serve(state: Arc<AppState>) -> anyhow::Result<()> {
     let local = listener.local_addr()?;
     println!("ultron-server listening on http://{local}");
 
+    let shutdown_state = state.clone();
     let app = router(state);
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(20));
+        loop {
+            tick.tick().await;
+            if shutdown_state.stopping.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+    })
     .await?;
     Ok(())
 }
@@ -1795,6 +2005,176 @@ mod tests {
             HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
         );
         headers
+    }
+
+    #[tokio::test]
+    async fn readiness_reports_model_failures_and_recovery() {
+        let home = std::env::temp_dir().join(format!(
+            "ultron-ready-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = AppState::new(ServiceConfig {
+            token: "readiness-test-token-with-at-least-32-characters".into(),
+            home: home.clone(),
+            port: 0,
+            bind: std::net::IpAddr::from([127, 0, 0, 1]),
+        })
+        .unwrap();
+        {
+            let mut voice = state.voice.write().await;
+            voice.asr_error = Some("ASR models are not installed".into());
+            voice.tts_error = Some("TTS model could not be loaded".into());
+        }
+        let job = state.start_job("test", None).await.unwrap();
+        assert_eq!(state.job_slots.available_permits(), MAX_CONCURRENT_JOBS - 1);
+        state.finish_job(&job.request_id).await;
+        state.finish_job(&job.request_id).await;
+        assert_eq!(state.job_slots.available_permits(), MAX_CONCURRENT_JOBS);
+        let Json(body) = ready(State(state.clone())).await;
+        assert_eq!(body["status"], "degraded");
+        assert_eq!(body["voice"]["asr_error"], "ASR models are not installed");
+        assert_eq!(body["voice"]["tts_error"], "TTS model could not be loaded");
+        assert_eq!(health().await.0["status"], "ok");
+        {
+            let mut voice = state.voice.write().await;
+            voice.asr_ready = true;
+            voice.tts_ready = true;
+            voice.asr_error = None;
+            voice.tts_error = None;
+        }
+        let Json(body) = ready(State(state.clone())).await;
+        assert_eq!(body["status"], "ready");
+        assert!(body["voice"]["asr_error"].is_null());
+        assert!(body["voice"]["tts_error"].is_null());
+        use tower::ServiceExt;
+        for body in [
+            "{".to_string(),
+            r#"{"query":""}"#.to_string(),
+            json!({"query": "x".repeat(2_001)}).to_string(),
+        ] {
+            let response = router(state.clone())
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/api/search")
+                        .header(
+                            header::AUTHORIZATION,
+                            format!("Bearer {}", state.config.token),
+                        )
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(axum::body::Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(response.status().is_client_error());
+            let request_id = response.headers()["x-request-id"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let bytes = axum::body::to_bytes(response.into_body(), 65_536)
+                .await
+                .unwrap();
+            let error: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(error["error"]["request_id"], request_id);
+            assert!(error["error"]["code"].is_string());
+        }
+        drop(state);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_closes_listener_and_preserves_database() {
+        let home = std::env::temp_dir().join(format!("ultron-stop-{}", uuid_like(0)));
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let state = AppState::new(ServiceConfig {
+            token: "shutdown-test-token-with-at-least-32-characters".into(),
+            home: home.clone(),
+            port,
+            bind: std::net::IpAddr::from([127, 0, 0, 1]),
+        })
+        .unwrap();
+        state.db.lock().await.execute_batch(
+            "CREATE TABLE shutdown_sentinel(value TEXT); INSERT INTO shutdown_sentinel VALUES ('preserved');"
+        ).unwrap();
+        let serving = tokio::spawn(serve(state.clone()));
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{port}");
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if client
+                    .get(format!("{base}/api/health"))
+                    .send()
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let job = state.start_job("stalled-test", None).await.unwrap();
+        let response = client
+            .post(format!("{base}/api/stop"))
+            .bearer_auth(&state.config.token)
+            .send()
+            .await
+            .unwrap();
+        assert!(response.status().is_success());
+        assert!(job.cancelled.load(Ordering::Relaxed));
+        state.finish_job(&job.request_id).await;
+        tokio::time::timeout(Duration::from_secs(3), serving)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            client
+                .get(format!("{base}/api/health"))
+                .send()
+                .await
+                .is_err()
+        );
+        let db_path = state.config.database_path();
+        drop(state);
+        let db = crate::db::open(&db_path).unwrap();
+        let value: String = db
+            .query_row("SELECT value FROM shutdown_sentinel", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(value, "preserved");
+        drop(db);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelling_stalled_work_drops_downstream_future() {
+        struct Dropped(Arc<AtomicBool>);
+        impl Drop for Dropped {
+            fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = Dropped(dropped.clone());
+        let flag = cancelled.clone();
+        let task = tokio::spawn(async move {
+            cancellable(&flag, async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            }).await
+        });
+        cancelled.store(true, Ordering::Relaxed);
+        let error = tokio::time::timeout(Duration::from_millis(250), task)
+            .await.unwrap().unwrap().unwrap_err();
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert!(dropped.load(Ordering::Relaxed));
     }
 
     #[test]
@@ -1847,11 +2227,17 @@ mod tests {
     fn the_origin_must_match_the_host() {
         let mut headers = HeaderMap::new();
         headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:4760"));
-        headers.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:4760"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:4760"),
+        );
         assert!(origin_matches_host(&headers));
 
         // A different port is a different origin.
-        headers.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:9999"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9999"),
+        );
         assert!(!origin_matches_host(&headers));
 
         // A different host is a different origin.
@@ -1859,7 +2245,10 @@ mod tests {
         assert!(!origin_matches_host(&headers));
 
         // HTTPS is not accepted: the service speaks plain HTTP.
-        headers.insert(header::ORIGIN, HeaderValue::from_static("https://127.0.0.1:4760"));
+        headers.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("https://127.0.0.1:4760"),
+        );
         assert!(!origin_matches_host(&headers));
     }
 

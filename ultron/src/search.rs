@@ -862,14 +862,11 @@ impl SearchEngine {
 
         let mut round_results: Vec<SearchResult> = Vec::new();
         for chunk in plan_queries.chunks(self.options.parallelism.max(1)) {
-            let mut handles = Vec::new();
-            for q in chunk {
-                let engine = self.clone();
-                let q = q.clone();
-                handles.push(tokio::spawn(async move { engine.run_query(&q).await }));
-            }
-            for handle in handles {
-                if let Ok(Ok(mut r)) = handle.await {
+            let results = futures_util::future::join_all(
+                chunk.iter().map(|q| self.run_query(q)),
+            ).await;
+            for result in results {
+                if let Ok(mut r) = result {
                     round_results.append(&mut r);
                 }
             }
@@ -906,23 +903,12 @@ impl SearchEngine {
         // The pages are fetched concurrently, but they are collected in
         // the *ranking* order afterwards — the order is what the corpus
         // and the read model rely on.
-        let mut fetches = Vec::with_capacity(urls.len());
-        for url in urls {
-            let engine = self.clone();
-            fetches.push(tokio::spawn(async move {
-                match engine.fetch_page(&url).await {
-                    Ok(page) => Some(page),
-                    Err(_) => None,
-                }
-            }));
-        }
-
-        let mut pages: Vec<PageContent> = Vec::with_capacity(PAGES_TO_FETCH);
-        for fetch in fetches {
-            if let Ok(Some(page)) = fetch.await {
-                pages.push(page);
-            }
-        }
+        // Keep child futures owned by this search: cancellation drops them
+        // all, while join_all preserves ranking order and concurrency.
+        let fetched = futures_util::future::join_all(
+            urls.iter().map(|url| self.fetch_page(url)),
+        ).await;
+        let mut pages: Vec<PageContent> = fetched.into_iter().filter_map(Result::ok).collect();
 
         // The Wikipedia articles come first: they are the most reliable
         // material, and a corpus entry is worth more than a search
