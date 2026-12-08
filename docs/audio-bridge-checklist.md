@@ -87,6 +87,32 @@ builds/tests in Docker, and records the observed results. The user supplies a
 known spoken phrase for an accuracy check. Empty recognition of near-silent audio
 is not a passing speech-quality result.
 
+## P1 service verification (2026-12-08, in progress)
+
+P1 is not accepted yet. The service now returns ASR/TTS failure reasons in
+readiness, normalizes HTTP errors with a server-generated request identifier,
+shares the online search path with voice, cancels owned downstream futures,
+and closes the listener on `/api/stop`. Search ingestion is transactional and
+checks cancellation before committing. Recall also participates in admission
+limits. Repeated job cleanup cannot increase capacity beyond its configured bound.
+
+Observed verification:
+
+- Readiness failure/recovery and malformed JSON error envelopes passed.
+- The real loopback HTTP stop test passed: listener closed and a sentinel row
+  survived reopening the isolated database.
+- A stalled-future cancellation test passed within a 250 ms deadline.
+- The 13 server tests passed ten consecutive runs before the final origin-policy change.
+- Library and corpus regression suites passed during development.
+- The first offline gate failed solely because its newly added P1 HTTP target
+  had not yet been created. Build, library, protocol, corpus, self-test and
+  benchmarks passed; a complete gate must be rerun after integration.
+
+Still unverified: full shared schema acceptance, cancellation during real fixture
+network/DB contention, shutdown under active fixture work, HTTP integration
+repeated ten times, and phase commit/push. No real speech, clap or playback
+acceptance is implied by these service checks.
+
 ## Local test procedure
 
 Run from the repository root with Docker Desktop running. The Python virtual
