@@ -14,9 +14,16 @@ import type {
   Citation,
   CorpusHit,
   Dashboard,
+  EngineDateCell,
+  EngineDateState,
+  Evidence,
+  EvidenceComparison,
+  EvidenceRelation,
   HeatCell,
   HeatGroup,
+  HourWeekdayCell,
   Page,
+  PipelineRun,
   PipelineRunResult,
   QueryResult,
   Status,
@@ -107,31 +114,96 @@ export function normalizePage(raw: unknown): Page {
 }
 
 /**
+ * Map a server relation name onto the closed set the UI understands.
+ *
+ * An unknown value becomes `unknown` rather than throwing: a newer server
+ * must not break an older bundled client.
+ */
+function normalizeRelation(raw: unknown): EvidenceRelation {
+  const name = asString(raw).trim().toLowerCase();
+  switch (name) {
+    case 'agree':
+    case 'numeric_difference':
+    case 'negation_difference':
+    case 'time_context_difference':
+    case 'not_comparable':
+      return name;
+    default:
+      return 'unknown';
+  }
+}
+
+/** Normalise one evidence item. */
+export function normalizeEvidence(raw: unknown): Evidence {
+  return {
+    id: asString(pick(raw, 'id', 'anchor', 'key'), ''),
+    url: asString(pick(raw, 'url', 'link')),
+    title: asString(pick(raw, 'title', 'name'), '(untitled)'),
+    source: asString(pick(raw, 'source', 'engine'), 'unknown'),
+    excerpt: asString(pick(raw, 'excerpt', 'snippet', 'text', 'sentence')),
+    start: asNumber(pick(raw, 'start', 'offset_start')),
+    end: asNumber(pick(raw, 'end', 'offset_end')),
+    score: asNumber(pick(raw, 'score', 'relevance')),
+  };
+}
+
+/** Normalise one comparison between two evidence items. */
+export function normalizeComparison(raw: unknown): EvidenceComparison {
+  const left = pick(raw, 'left_value', 'leftValue');
+  const right = pick(raw, 'right_value', 'rightValue');
+  return {
+    leftId: asString(pick(raw, 'left_id', 'leftId')),
+    rightId: asString(pick(raw, 'right_id', 'rightId')),
+    leftUrl: asString(pick(raw, 'left_url', 'leftUrl')),
+    rightUrl: asString(pick(raw, 'right_url', 'rightUrl')),
+    relation: normalizeRelation(pick(raw, 'relation', 'kind', 'type')),
+    note: asString(pick(raw, 'note', 'detail', 'summary')),
+    leftValue: left === undefined || left === null ? null : asNumber(left),
+    rightValue: right === undefined || right === null ? null : asNumber(right),
+    unit: pick(raw, 'unit') === undefined || pick(raw, 'unit') === null ? null : asString(pick(raw, 'unit')),
+    timeContext:
+      pick(raw, 'time_context', 'timeContext') === undefined || pick(raw, 'time_context', 'timeContext') === null
+        ? null
+        : asString(pick(raw, 'time_context', 'timeContext')),
+  };
+}
+
+/**
  * Normalise an answer.
  *
- * The server may nest the answer under `answer` / `result` / `data`, or send
- * it at the top level. All three are accepted.
+ * The real `SearchResponse` puts the answer **text** under `answer` and every
+ * supporting field (`citations`, `evidence`, `comparisons`, …) as a *sibling*
+ * of it. A nested shape (`{answer: {text, citations}}`) is also accepted, so
+ * the adapter reads both rather than assuming one.
  */
 export function normalizeAnswer(raw: unknown): Answer {
-  const source = pick(raw, 'answer', 'result', 'data') ?? raw;
-  const container = source && typeof source === 'object' ? (source as Record<string, unknown>) : {};
-  const citations = asArray(container.citations ?? pick(source, 'citations', 'sources', 'references')).map(
-    normalizeCitation,
-  );
-  const pages = asArray(container.pages ?? pick(source, 'pages', 'documents')).map(normalizePage);
-  const enginesUsed = asStringList(
-    container.engines_used ?? container.enginesUsed ?? pick(source, 'engines_used', 'enginesUsed', 'engines'),
-  );
-  const enginesFailed = asStringList(
-    container.engines_failed ?? container.enginesFailed ?? pick(source, 'engines_failed', 'enginesFailed'),
+  const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const nested = pick(source, 'result', 'data');
+  const container =
+    nested && typeof nested === 'object' ? (nested as Record<string, unknown>) : source;
+
+  // `answer` may be the text itself (the real shape) or an object (a nested
+  // shape). The text is read from whichever field actually carries a string.
+  const answerField = source['answer'] ?? container['answer'];
+  const text =
+    typeof answerField === 'string' ? answerField : asString(pick(container, 'text', 'content', 'summary'));
+
+  const citations = asArray(pick(container, 'citations', 'sources', 'references')).map(normalizeCitation);
+  const pages = asArray(pick(container, 'pages', 'documents')).map(normalizePage);
+  const evidence = asArray(pick(container, 'evidence', 'quotes')).map(normalizeEvidence);
+  const comparisons = asArray(pick(container, 'comparisons', 'conflicts', 'differences')).map(
+    normalizeComparison,
   );
   return {
-    text: asString(pick(container, 'text', 'answer', 'content', 'summary')),
+    text,
     citations,
-    enginesUsed,
-    enginesFailed,
+    enginesUsed: asStringList(pick(container, 'engines_used', 'enginesUsed', 'engines')),
+    enginesFailed: asStringList(pick(container, 'engines_failed', 'enginesFailed')),
     elapsedMs: asNumber(pick(container, 'elapsed_ms', 'elapsedMs', 'duration_ms', 'took_ms')),
     pages,
+    evidence,
+    comparisons,
+    subQueries: asStringList(pick(container, 'sub_queries', 'subQueries')),
     cancelled: asBoolean(pick(container, 'cancelled', 'canceled', 'aborted')),
   };
 }
@@ -159,14 +231,16 @@ export function normalizeHit(raw: unknown): CorpusHit {
  * neither — the tabs render whichever is present.
  */
 export function normalizeQueryResult(raw: unknown, fallbackOffline = false): QueryResult {
+  // The real search response carries an *answer string* at `answer`, so a
+  // bare string is not an error shape and must not be dropped.
   const answerRaw = pick(raw, 'answer', 'result');
   const hasAnswer = answerRaw !== undefined && answerRaw !== null;
   const hitsRaw = pick(raw, 'hits', 'results', 'corpus', 'units');
   const hits = asArray(hitsRaw).map(normalizeHit);
-  const errorRaw = pick(raw, 'error', 'message', 'detail');
+  const errorRaw = pick(raw, 'error', 'detail');
   const error = errorRaw === undefined || errorRaw === null ? null : asString(errorRaw);
   return {
-    answer: hasAnswer ? normalizeAnswer(answerRaw) : null,
+    answer: hasAnswer ? normalizeAnswer(raw) : null,
     hits,
     error,
     offline: asBoolean(pick(raw, 'offline', 'local_only', 'localOnly'), fallbackOffline),
@@ -177,13 +251,18 @@ export function normalizeQueryResult(raw: unknown, fallbackOffline = false): Que
 export function normalizeStatus(raw: unknown): Status {
   const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const offline = asBoolean(pick(source, 'offline', 'is_offline'), false);
+  // `/api/status` reports `running_jobs`, not a unit count. Absent is
+  // `null`, not `0`: an unmeasured corpus size must not read as empty.
+  const unitsRaw = pick(source, 'units', 'unit_count', 'corpus_size', 'unitCount');
+  const running = pick(source, 'running_jobs', 'running', 'in_flight', 'working');
   return {
     offline,
-    busy: asBoolean(pick(source, 'busy', 'in_flight', 'running', 'working'), false),
+    busy: asBoolean(running !== undefined ? running : pick(source, 'busy'), false) ||
+      (typeof running === 'number' && running > 0),
     listening: asBoolean(pick(source, 'listening', 'mic_listening', 'micListening'), false),
     awake: asBoolean(pick(source, 'awake', 'wake'), false),
-    units: asNumber(pick(source, 'units', 'unit_count', 'corpus_size', 'unitCount')),
-    state: asString(pick(source, 'state', 'status', 'mode'), 'idle'),
+    units: unitsRaw === undefined || unitsRaw === null ? null : asNumber(unitsRaw),
+    state: asString(pick(source, 'state', 'status', 'mode'), ''),
     extra: source,
   };
 }
@@ -201,7 +280,7 @@ export function normalizeConfig(raw: unknown): AppConfig {
  * `label` and `count` are the two fields the server must supply; everything
  * else is derived, because the grid geometry is a rendering concern.
  */
-function normalizeHeatCell(raw: unknown, index: number, total: number): HeatCell {
+function normalizeHeatCell(raw: unknown, index: number, _total: number): HeatCell {
   const count = asNumber(pick(raw, 'count', 'value', 'total', 'n'));
   const intensity = asNumber(pick(raw, 'intensity', 'weight', 'level'), 0);
   const column = asNumber(pick(raw, 'column', 'col', 'x'), index);
@@ -220,39 +299,190 @@ function normalizeHeatCell(raw: unknown, index: number, total: number): HeatCell
 /**
  * Normalise the dashboard.
  *
- * The heat-map *shape* is not final, so the adapter accepts several shapes:
+ * The server sends a *read model*, not a chart: totals, a quality block,
+ * two dense heat maps and two breakdowns. The adapter reshapes those into
+ * drawing primitives (`HeatCell` / `HeatGroup`) so no view has to know
+ * about row-major indexing, but it never invents a number — an absent
+ * measurement stays absent (`state: 'unknown'`) rather than becoming zero.
  *
- * - `timeline` as an array of buckets;
- * - `timeline` as an object keyed by bucket name;
- * - a plain array of `{date, count}` pairs.
- *
- * Intensity is normalised against the largest bucket in the set, so the grid
- * always uses the full colour range even when the server sends raw counts.
+ * Accepted aliases are kept for the pre-P6 payload (`timeline`, `sources`,
+ * `calendar`), because a stale browser may still be holding an old bundle.
  */
 export function normalizeDashboard(raw: unknown): Dashboard {
   const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
-  const timelineRaw = pick(source, 'timeline', 'activity', 'buckets', 'series');
-  const timelineCells = normalizeHeatSeries(timelineRaw);
+  const totalsRaw = pick(source, 'totals', 'counts') ?? {};
+  const totals = {
+    units: asNumber(pick(totalsRaw, 'units', 'unit_count')),
+    queries: asNumber(pick(totalsRaw, 'queries', 'query_count')),
+    rawCaptures: asNumber(pick(totalsRaw, 'raw_captures', 'raw')),
+    evidence: asNumber(pick(totalsRaw, 'evidence', 'entities')),
+  };
 
-  const calendarRaw = pick(source, 'calendar', 'heatmap', 'heat_map', 'calendar_heatmap');
-  const calendarCells = normalizeHeatSeries(calendarRaw);
+  const qualityRaw = pick(source, 'quality') ?? {};
+  const coverage = asNumber(pick(qualityRaw, 'coverage'));
+  const quality = {
+    score: asNumber(pick(qualityRaw, 'score')),
+    coverage: coverage > 1 ? coverage / 100 : coverage,
+    unitsTotal: asNumber(pick(qualityRaw, 'units_total')),
+    unitsTraced: asNumber(pick(qualityRaw, 'units_traced')),
+    unitsDated: asNumber(pick(qualityRaw, 'units_dated')),
+    unitsUndated: asNumber(pick(qualityRaw, 'units_undated')),
+  };
 
-  const sourcesRaw = pick(source, 'sources', 'source_mix', 'kinds', 'by_source', 'mix');
-  const sources = normalizeHeatGroups(sourcesRaw);
+  const heatmaps = pick(source, 'heatmaps') ?? {};
+  const hourRaw = pick(heatmaps, 'hour_weekday', 'hourWeekday') ?? {};
+  const hourCells = normalizeHourWeekday(hourRaw);
+  const engineRaw = pick(heatmaps, 'engine_date', 'engineDate') ?? {};
+  const engineCells = normalizeEngineDate(engineRaw);
 
+  const breakdown = pick(source, 'breakdown') ?? {};
+  const kinds = normalizeHeatGroups(pick(breakdown, 'by_kind', 'byKind', 'kinds') ?? pick(source, 'sources'));
+  const sources = normalizeHeatGroups(
+    pick(breakdown, 'by_source', 'bySource', 'sources') ?? pick(source, 'source_mix', 'sources'),
+  );
+
+  const pipelineRaw = pick(source, 'pipeline') ?? {};
+  const runs = asArray(pick(pipelineRaw, 'runs')).map(normalizeRun);
+  const untraced = asArray(pick(pipelineRaw, 'untraced_unit_ids', 'untracedUnitIds'))
+    .map((entry) => asNumber(entry))
+    .filter((id) => id > 0);
+
+  const timelineCells = normalizeHeatSeries(pick(source, 'timeline', 'activity', 'series'));
+  const calendarCells = normalizeHeatSeries(pick(source, 'calendar'));
   const topics = asStringList(pick(source, 'topics', 'top_topics', 'keywords'));
 
   const empty =
-    timelineCells.length === 0 && calendarCells.length === 0 && sources.length === 0 && topics.length === 0;
+    totals.units === 0 &&
+    totals.queries === 0 &&
+    totals.rawCaptures === 0 &&
+    totals.evidence === 0 &&
+    hourCells.length === 0 &&
+    engineCells.length === 0 &&
+    kinds.length === 0 &&
+    sources.length === 0 &&
+    runs.length === 0;
 
-  return { timeline: timelineCells, sources, calendar: calendarCells, topics, empty, raw };
+  return {
+    generatedAt: asNumber(pick(source, 'generated_at', 'generatedAt')),
+    timezone: asString(pick(source, 'timezone'), 'UTC'),
+    totals,
+    quality,
+    hourWeekday: hourCells,
+    engineDate: engineCells,
+    kinds,
+    sources,
+    runs,
+    untraced,
+    timeline: timelineCells,
+    calendar: calendarCells,
+    topics,
+    empty,
+    raw,
+  };
+}
+
+/**
+ * Turn the dense 7 × 24 count grid into cells.
+ *
+ * The server sends the grid row-major by weekday then hour, with
+ * `weekday_order` and `hour_labels` alongside. Reading the labels from the
+ * payload rather than hard-coding them means a server that changes its
+ * week start does not silently mislabel every row.
+ */
+function normalizeHourWeekday(raw: unknown): HourWeekdayCell[] {
+  const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const counts = asArray(pick(source, 'cells'));
+  if (counts.length === 0) return [];
+
+  const weekdayOrder = asStringList(pick(source, 'weekday_order', 'weekdayOrder'));
+  const hourLabels = asStringList(pick(source, 'hour_labels', 'hourLabels'));
+  const max = asNumber(
+    pick(source, 'max'),
+    counts.reduce<number>((acc, value) => Math.max(acc, asNumber(value)), 0),
+  );
+
+  return counts.map((value, index) => {
+    const weekday = Math.floor(index / 24);
+    const hour = index % 24;
+    const count = asNumber(value);
+    const dayLabel = weekdayOrder[weekday] ?? ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][weekday] ?? `#${weekday}`;
+    const hourLabel = hourLabels[hour] ?? `${hour.toString().padStart(2, '0')}`;
+    return {
+      label: dayLabel,
+      column: hour,
+      row: weekday,
+      count,
+      intensity: max > 0 ? count / max : 0,
+      title: `${dayLabel} ${hourLabel}:00 — ${count}`,
+    };
+  });
+}
+
+/**
+ * Turn the engine × date cells into a strip.
+ *
+ * `state` matters as much as the count: `unknown` means the engine never
+ * reported a date for that day, which is a *missing measurement*, not a
+ * day with no activity. The view draws the two differently.
+ */
+function normalizeEngineDate(raw: unknown): EngineDateCell[] {
+  const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+  const cells = asArray(pick(source, 'cells'));
+  const max = asNumber(
+    pick(source, 'max'),
+    cells.reduce<number>((acc, cell) => Math.max(acc, asNumber(pick(cell, 'count'))), 0),
+  );
+
+  const mapped: EngineDateCell[] = cells.map((entry, index) => {
+    const count = asNumber(pick(entry, 'count'));
+    const days = asNumber(pick(entry, 'day'));
+    const stateName = asString(pick(entry, 'state'), 'counted');
+    const state: EngineDateState =
+      stateName === 'unknown' || stateName === 'zero' || stateName === 'counted' ? stateName : 'counted';
+    return {
+      day: days,
+      label: formatDay(days),
+      state,
+      count,
+      intensity: state === 'unknown' ? 0 : max > 0 ? count / max : 0,
+      title:
+        state === 'unknown'
+          ? `${formatDay(days)} — no date reported`
+          : `${formatDay(days)} — ${count}`,
+      column: index,
+    };
+  });
+
+  return mapped;
+}
+
+/** One pipeline run, as the dashboard lists it. */
+function normalizeRun(raw: unknown): PipelineRun {
+  return {
+    runId: asNumber(pick(raw, 'run_id', 'runId')),
+    status: asString(pick(raw, 'status'), 'unknown'),
+    unitsSeen: asNumber(pick(raw, 'units_seen', 'unitsSeen')),
+    unitsAdded: asNumber(pick(raw, 'units_added', 'unitsAdded')),
+    rawCaptured: asNumber(pick(raw, 'raw_captured', 'rawCaptured')),
+    evidenceCreated: asNumber(pick(raw, 'evidence_created', 'evidenceCreated')),
+    quality: asNumber(pick(raw, 'quality')),
+    error: asString(pick(raw, 'error')),
+  };
+}
+
+/** A UTC day number as `YYYY-MM-DD`. */
+function formatDay(day: number): string {
+  if (!Number.isFinite(day) || day <= 0) return '—';
+  const date = new Date(day * 1_000);
+  if (Number.isNaN(date.getTime())) return '—';
+  return date.toISOString().slice(0, 10);
 }
 
 /** Turn any accepted heat-map series shape into a list of cells. */
 function normalizeHeatSeries(raw: unknown): HeatCell[] {
   const entries: { value: unknown; key: string }[] = [];
   if (Array.isArray(raw)) {
-    raw.forEach((value, index) => entries.push({ value, key: '' }));
+    raw.forEach((value) => entries.push({ value, key: '' }));
   } else if (raw && typeof raw === 'object') {
     for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
       entries.push({ value, key });

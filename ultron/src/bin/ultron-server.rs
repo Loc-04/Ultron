@@ -45,6 +45,7 @@ fn usage() {
   ENVIRONMENT:
     ULTRON_TOKEN   required, at least 32 characters
     ULTRON_HOME    optional, the data directory
+    ULTRON_WEB_DIR optional, the built Web client directory
     ULTRON_PORT    optional, the listening port
 "#,
     );

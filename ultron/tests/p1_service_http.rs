@@ -67,6 +67,7 @@ impl Fixture {
             home: home.clone(),
             port: 0,
             bind: std::net::IpAddr::from([127, 0, 0, 1]),
+            web_dir: None,
         })
         .expect("app state");
         Self {
@@ -138,7 +139,7 @@ impl Fixture {
 
 impl Drop for Fixture {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.state.db.try_lock() {
+        if let Ok(guard) = self.state.db.try_lock() {
             let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
         }
         let _ = std::fs::remove_dir_all(&self.home);
@@ -232,6 +233,74 @@ async fn the_session_cookie_works_and_cross_origin_is_refused() {
     let (status, body, _) = fixture.call(request).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
     assert_eq!(body["error"]["code"], "forbidden");
+}
+
+/// P1-4 (regression): a browser can exchange the token for a cookie **without
+/// already presenting a bearer token**.
+///
+/// This is the one flow the Web client depends on, and the one the first
+/// version of the suite could not see: its `post` helper always attached a
+/// bearer token, so it exercised the middleware rather than the browser's
+/// bootstrap. A page has no token header to send — requiring one at
+/// `/api/session` makes the client impossible to sign in.
+#[tokio::test]
+async fn the_session_exchange_needs_no_bearer_token() {
+    let fixture = Fixture::new("session-anonymous");
+
+    // Exactly what the client does: a POST with a JSON body and a same-origin
+    // `Origin`, and no `Authorization` header at all.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/session")
+        .header(header::HOST, "127.0.0.1:4760")
+        .header(header::ORIGIN, "http://127.0.0.1:4760")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"token": TOKEN}).to_string()))
+        .unwrap();
+    let (status, body, _) = fixture.call(request).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the cookie exchange must work without a bearer token: {body}"
+    );
+    assert_eq!(body["ok"], true);
+
+    // It still refuses a wrong token, so being reachable is not the same as
+    // being unauthenticated.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/session")
+        .header(header::HOST, "127.0.0.1:4760")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"token": "wrong-token-that-is-long-enough"}).to_string()))
+        .unwrap();
+    let (status, body, _) = fixture.call(request).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+
+    // And a cross-origin exchange is refused, because otherwise any page on
+    // the machine could mint a session.
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/session")
+        .header(header::HOST, "127.0.0.1:4760")
+        .header(header::ORIGIN, "http://evil.test")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(json!({"token": TOKEN}).to_string()))
+        .unwrap();
+    let (status, body, _) = fixture.call(request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "forbidden");
+
+    // Every other protected route is still protected without one.
+    for path in ["/api/status", "/api/dashboard", "/api/config"] {
+        let (status, _, _) = fixture.get(path, None, None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "{path} must stay protected"
+        );
+    }
 }
 
 /// P1-3: a malformed body, an empty query and an oversized query all produce
@@ -413,6 +482,7 @@ async fn stopping_closes_the_listener_and_preserves_data() {
         home: fixture.home.clone(),
         port,
         bind: std::net::IpAddr::from([127, 0, 0, 1]),
+        web_dir: None,
     })
     .expect("state");
     state
@@ -549,6 +619,104 @@ async fn a_caller_chosen_request_id_is_echoed_and_unique() {
         .await;
     assert_eq!(duplicate.unwrap_err().status, StatusCode::CONFLICT);
     fixture.state.finish_job(&job.request_id).await;
+}
+
+/// P1-2: a configured Web client directory is served, and an unknown API path
+/// stays an API error rather than returning HTML.
+#[tokio::test]
+async fn the_web_client_is_served_when_configured() {
+    let fixture = Fixture::new("web-client");
+    let web = fixture.home.join("web");
+    std::fs::create_dir_all(&web).expect("web dir");
+    std::fs::write(web.join("index.html"), "<!doctype html><title>Ultron</title>").unwrap();
+    std::fs::create_dir_all(web.join("assets")).unwrap();
+    std::fs::write(web.join("assets/app.js"), "console.log('ultron');").unwrap();
+
+    let state = AppState::new(ServiceConfig {
+        token: TOKEN.to_string(),
+        home: fixture.home.clone(),
+        port: 0,
+        bind: std::net::IpAddr::from([127, 0, 0, 1]),
+        web_dir: Some(web.clone()),
+    })
+    .expect("state with a client bundle");
+
+    let response = router(state.clone())
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+
+    let response = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/assets/app.js")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/javascript"));
+
+    // A client-side route that is not a file gets the index.
+    let response = router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/dashboard")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .starts_with("text/html"));
+
+    // Traversal must not escape the client directory.
+    for escape in ["/../Cargo.toml", "/assets/../../Cargo.toml"] {
+        let response = router(state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(escape)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert!(
+            !String::from_utf8_lossy(&body).contains("[package]"),
+            "a traversal path must never read outside the client: {escape}"
+        );
+    }
+
+    // An unknown API path is still an API error, not a page.
+    let response = router(state)
+        .oneshot(
+            Request::builder()
+                .uri("/api/nope")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let body = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("not_found"));
 }
 
 /// P1-5: the service refuses to start with a missing or short token, and

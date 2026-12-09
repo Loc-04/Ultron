@@ -91,6 +91,9 @@ pub const HOME_ENV: &str = "ULTRON_HOME";
 /// The environment variable holding the listening port.
 pub const PORT_ENV: &str = "ULTRON_PORT";
 
+/// The environment variable holding the built Web client directory.
+pub const WEB_DIR_ENV: &str = "ULTRON_WEB_DIR";
+
 /// The default listening port.
 pub const DEFAULT_PORT: u16 = 4760;
 
@@ -242,6 +245,8 @@ pub struct ServiceConfig {
     pub port: u16,
     /// The address to bind.
     pub bind: std::net::IpAddr,
+    /// The optional directory holding the built Web client.
+    pub web_dir: Option<std::path::PathBuf>,
 }
 
 impl ServiceConfig {
@@ -304,11 +309,18 @@ impl ServiceConfig {
             _ => crate::paths::resolve_data_dir(),
         };
 
+        let web_dir = std::env::var(WEB_DIR_ENV)
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty())
+            .map(std::path::PathBuf::from);
+
         Ok(Self {
             token,
             home,
             port,
             bind: std::net::IpAddr::from([0, 0, 0, 0]),
+            web_dir,
         })
     }
 
@@ -757,8 +769,17 @@ async fn response_envelope(request: axum::extract::Request, next: Next) -> Respo
 }
 
 /// Whether the path is served without authentication.
+///
+/// These are the *bootstrap* paths. A page cannot present a bearer token — it
+/// has none until it is given one — so requiring one here would make the
+/// cookie exchange unreachable for the only client that needs it.
+///
+/// `/api/session` is on this list for exactly that reason, and it is not a
+/// hole: the handler compares the submitted token itself, in constant time,
+/// and refuses a mismatching `Origin`. The token is the credential; the
+/// middleware's job is to *repeat* that check for every later request.
 pub fn is_public_path(path: &str) -> bool {
-    matches!(path, "/api/health" | "/api/ready")
+    matches!(path, "/api/health" | "/api/ready" | "/api/session")
 }
 
 // ---------------------------------------------------------------------------
@@ -2069,16 +2090,90 @@ pub fn router(state: Arc<AppState>) -> Router {
             auth_middleware,
         ));
 
-    Router::new()
-        .merge(api)
-        .fallback(|| async {
-            (
-                StatusCode::NOT_FOUND,
-                Json(json!({"error": {"code": "not_found", "message": "no such endpoint"}})),
-            )
-        })
-        .layer(middleware::from_fn(response_envelope))
+    let mut app = Router::new().merge(api);
+
+    // The optional single-page client. When no bundle is configured the
+    // service is API-only and says so on the root path instead of 404-ing
+    // without explanation.
+    match state.config.web_dir.clone() {
+        Some(dir) if dir.is_dir() => {
+            app = app.fallback(move |uri: axum::http::Uri| serve_web(dir.clone(), uri));
+        }
+        _ => {
+            app = app.fallback(api_only_notice);
+        }
+    }
+
+    app.layer(middleware::from_fn(response_envelope))
         .with_state(state)
+}
+
+/// The answer for a path that is not an API endpoint and has no client bundle.
+async fn api_only_notice() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": {
+                "code": "not_found",
+                "message": "no such endpoint; the Web client is not installed in this image",
+            }
+        })),
+    )
+        .into_response()
+}
+
+/// Serve a file from the built client, falling back to `index.html`.
+///
+/// A client-side route is not a file, so an unknown non-API path gets the
+/// index and the client router decides. An unknown `/api/...` path stays an
+/// API error: answering it with HTML would make a broken client look fine.
+async fn serve_web(dir: std::path::PathBuf, uri: axum::http::Uri) -> Response {
+    if uri.path().starts_with("/api/") {
+        return api_only_notice().await;
+    }
+
+    // A path with `..` or a NUL byte is rejected before touching the
+    // filesystem; the join below must never escape the client directory.
+    let requested = uri.path().trim_start_matches('/');
+    let safe = !requested.is_empty()
+        && !requested.contains('\0')
+        && requested
+            .split('/')
+            .all(|segment| segment != ".." && !segment.contains('\\'));
+
+    if safe {
+        let candidate = dir.join(requested);
+        if candidate.starts_with(&dir) && candidate.is_file() {
+            match tokio::fs::read(&candidate).await {
+                Ok(bytes) => {
+                    let content_type = media_type(&candidate);
+                    return ([(header::CONTENT_TYPE, content_type)], bytes).into_response();
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    match tokio::fs::read(dir.join("index.html")).await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8")], bytes).into_response(),
+        Err(_) => api_only_notice().await,
+    }
+}
+
+/// The content type of a static file, from its extension.
+fn media_type(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|value| value.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("webmanifest") => "application/manifest+json",
+        Some("woff2") => "font/woff2",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Bind the listener and serve until the process is stopped.
@@ -2135,6 +2230,7 @@ mod tests {
             home: home.clone(),
             port: 0,
             bind: std::net::IpAddr::from([127, 0, 0, 1]),
+            web_dir: None,
         })
         .unwrap();
         {
@@ -2211,6 +2307,7 @@ mod tests {
             home: home.clone(),
             port,
             bind: std::net::IpAddr::from([127, 0, 0, 1]),
+            web_dir: None,
         })
         .unwrap();
         state.db.lock().await.execute_batch(

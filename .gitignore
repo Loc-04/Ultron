@@ -42,3 +42,10 @@ venv/
 # ── Temporary scratch dirs & partial artefacts ────────────────────────────
 .tmp-*/
 *.partial
+
+# ── Web client dependencies and build output ──────────────────────────────
+# `node_modules` is restored by `npm ci` inside the Docker web stage; `dist`
+# is compiled there too. Neither is source, and committing either would put
+# ~40 MB of vendored JavaScript in the history.
+web/node_modules/
+web/dist/

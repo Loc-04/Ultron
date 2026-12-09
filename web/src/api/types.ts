@@ -24,6 +24,53 @@ export interface Page {
   text: string;
 }
 
+/**
+ * One attributed sentence behind the answer (`search::Evidence`).
+ *
+ * `start` and `end` are character offsets into the page text, so the view
+ * can show the excerpt in its context rather than as a loose fragment.
+ */
+export interface Evidence {
+  /** The anchor (`e1`, `e2`, …) the answer text refers to. */
+  id: string;
+  url: string;
+  title: string;
+  source: string;
+  excerpt: string;
+  start: number;
+  end: number;
+  score: number;
+}
+
+/**
+ * How two evidence items differ (`search::EvidenceRelation`).
+ *
+ * A relation is an *observation*, not a verdict: Ultron reports that two
+ * sources state different numbers, it never decides which one is right.
+ */
+export type EvidenceRelation =
+  | 'agree'
+  | 'numeric_difference'
+  | 'negation_difference'
+  | 'time_context_difference'
+  | 'not_comparable'
+  | 'unknown';
+
+/** A disagreement between two pieces of evidence (`search::EvidenceComparison`). */
+export interface EvidenceComparison {
+  leftId: string;
+  rightId: string;
+  leftUrl: string;
+  rightUrl: string;
+  relation: EvidenceRelation;
+  /** A short, neutral description of the difference. */
+  note: string;
+  leftValue: number | null;
+  rightValue: number | null;
+  unit: string | null;
+  timeContext: string | null;
+}
+
 /** A normalised answer (`search::Answer`). */
 export interface Answer {
   text: string;
@@ -32,6 +79,10 @@ export interface Answer {
   enginesFailed: string[];
   elapsedMs: number;
   pages: Page[];
+  evidence: Evidence[];
+  comparisons: EvidenceComparison[];
+  /** Whether the plan was decided before anything was fetched. */
+  subQueries: string[];
   /** Set when the server reported the request as cancelled. */
   cancelled: boolean;
 }
@@ -70,9 +121,15 @@ export interface Status {
   listening: boolean;
   /** True when the wake word was detected recently. */
   awake: boolean;
-  /** Number of corpus units known to the server. */
-  units: number;
-  /** Human-readable state name as reported by the server, if any. */
+  /**
+   * Number of corpus units, or `null` when the service did not report one.
+   *
+   * `/api/status` does not count units; the dashboard does. Rendering an
+   * absent count as `0` would claim an empty corpus, which is a different
+   * fact from "not measured here".
+   */
+  units: number | null;
+  /** The state name as reported by the server, or `''` when it sent none. */
   state: string;
   /** Any other keys the server sent, preserved for the diagnostics panel. */
   extra: Record<string, unknown>;
@@ -94,20 +151,93 @@ export interface HeatCell {
   title: string;
 }
 
-/** A named group of counts (source mix, engine mix, …). */
+/** One cell of the dense hourly × weekday map (`events::HourWeekdayCell`). */
+export interface HourWeekdayCell extends HeatCell {
+  /** Weekday row, 0 = Monday. */
+  row: number;
+  /** Hour column, 0..23 UTC. */
+  column: number;
+}
+
+/** The state of one day in the engine × date map (`events::DayState`). */
+export type EngineDateState = 'unknown' | 'zero' | 'counted';
+
+/** One day of the engine × date map. */
+export interface EngineDateCell {
+  /** Midnight UTC of the day, as a Unix timestamp. */
+  day: number;
+  /** `YYYY-MM-DD`, or `—` when the timestamp is unusable. */
+  label: string;
+  /** `unknown` is a missing measurement, never a zero. */
+  state: EngineDateState;
+  count: number;
+  intensity: number;
+  title: string;
+  column: number;
+}
+
+/** A named group of counts (source mix, kind mix, …). */
 export interface HeatGroup {
   label: string;
   count: number;
   intensity: number;
 }
 
+/** Corpus totals (`dashboard.totals`). */
+export interface DashboardTotals {
+  units: number;
+  queries: number;
+  rawCaptures: number;
+  evidence: number;
+}
+
+/** The measured corpus-quality block (`dashboard.quality`). */
+export interface DashboardQuality {
+  /** 0..1 overall score. */
+  score: number;
+  /** 0..1 traced coverage. */
+  coverage: number;
+  unitsTotal: number;
+  unitsTraced: number;
+  unitsDated: number;
+  unitsUndated: number;
+}
+
+/** One row of `dashboard.pipeline.runs`. */
+export interface PipelineRun {
+  runId: number;
+  status: string;
+  unitsSeen: number;
+  unitsAdded: number;
+  rawCaptured: number;
+  evidenceCreated: number;
+  quality: number;
+  error: string;
+}
+
 /** The dashboard payload, normalised. */
 export interface Dashboard {
-  /** Activity over time. */
-  timeline: HeatCell[];
-  /** Counts by kind / source. */
+  /** When the server generated the read model, as a Unix timestamp. */
+  generatedAt: number;
+  /** The time zone the heat maps are computed in. */
+  timezone: string;
+  totals: DashboardTotals;
+  quality: DashboardQuality;
+  /** The dense 7 × 24 UTC heat map. */
+  hourWeekday: HourWeekdayCell[];
+  /** The engine × date strip. */
+  engineDate: EngineDateCell[];
+  /** Units by kind. */
+  kinds: HeatGroup[];
+  /** Units by source. */
   sources: HeatGroup[];
-  /** Calendar grid: one row per week, one column per weekday. */
+  /** The recent pipeline runs. */
+  runs: PipelineRun[];
+  /** Units with no recorded raw capture. */
+  untraced: number[];
+  /** Pre-P6 activity buckets, kept for a stale bundle. */
+  timeline: HeatCell[];
+  /** Pre-P6 calendar grid, kept for a stale bundle. */
   calendar: HeatCell[];
   /** Top topics, if the server provides them. */
   topics: string[];

@@ -1,0 +1,127 @@
+"""P1-1 / P2-9: the CLI and the service must agree.
+
+These tests are offline: they never start Docker, never reach the network and
+never touch the user's data. Two things are checked:
+
+1. every route the CLI can call exists in the Rust router as source text;
+2. the CLI's request shapes and the service's response shapes are compared
+   against one shared table, so a rename on either side fails here rather than
+   silently in production.
+"""
+
+from __future__ import annotations
+
+import re
+import unittest
+from pathlib import Path
+
+SCRIPT_FILE = Path(__file__).resolve()
+SCRIPTS_DIR = SCRIPT_FILE.parent
+PROJECT = SCRIPTS_DIR.parent
+CLI = SCRIPTS_DIR / "ultron_cli.py"
+
+# The crate lives at `<repo>/ultron/src` locally, but the container mounts the
+# source tree flat at `/build/src`. Both layouts are legitimate.
+SERVER_CANDIDATES = (
+    PROJECT / "ultron" / "src" / "server.rs",
+    PROJECT / "src" / "server.rs",
+)
+SERVER = next((path for path in SERVER_CANDIDATES if path.is_file()), SERVER_CANDIDATES[0])
+
+
+def declared_routes() -> set[str]:
+    """Every `/api/...` path the Rust router actually declares."""
+    text = SERVER.read_text(encoding="utf-8")
+    return set(re.findall(r'\.route\("(/api[^"]*)"', text))
+
+
+def cli_routes() -> set[str]:
+    """Every `/api/...` path the CLI can call."""
+    text = CLI.read_text(encoding="utf-8")
+    paths = re.findall(r'\.(?:get|post)\("(/api[^"]*)"', text)
+    return set(paths)
+
+
+def cli_command_names() -> list[str]:
+    """The names of the advertised sub-commands."""
+    text = CLI.read_text(encoding="utf-8")
+    block = text.split("COMMANDS: list[Command] = [", 1)[1].split("]", 1)[0]
+    return re.findall(r'Command\("([^"]+)"', block)
+
+
+class RoutesAgree(unittest.TestCase):
+    def test_every_cli_route_exists_in_the_router(self) -> None:
+        declared = declared_routes()
+        used = cli_routes()
+        self.assertTrue(declared, "the router must declare at least one route")
+        self.assertTrue(used, "the CLI must call at least one route")
+        missing = sorted(used - declared)
+        self.assertEqual(
+            missing,
+            [],
+            "the CLI calls routes the service does not serve: " + ", ".join(missing),
+        )
+
+    def test_no_dead_routes_are_advertised(self) -> None:
+        # P2-9: every advertised command maps to a real route. `status`,
+        # `doctor` and `stop` are local (Docker and process control), so they
+        # are allowed to have no HTTP route.
+        local_only = {"status", "doctor", "stop", "export"}
+        advertised = set(cli_command_names())
+        self.assertTrue(advertised, "the CLI must advertise its commands")
+        text = CLI.read_text(encoding="utf-8")
+        block = text.split("COMMANDS: list[Command] = [", 1)[1].split("]", 1)[0]
+        used_paths = set(re.findall(r'\.(?:get|post)\("(/api[^"]*)"', text))
+        self.assertFalse(
+            re.search(r'"/api/(run|speak|pipeline|export)"', text),
+            "a command still calls a route that does not exist",
+        )
+        self.assertTrue(used_paths, "at least one command must reach the service")
+        self.assertEqual(
+            advertised - local_only,
+            {"search", "recall", "pipeline"},
+            "the advertised remote commands changed; update this test on purpose",
+        )
+
+
+class RouteBinding(unittest.TestCase):
+    """Each command must be wired to the endpoint that matches its purpose."""
+
+    def test_pipeline_uses_the_real_run_endpoint(self) -> None:
+        text = CLI.read_text(encoding="utf-8")
+        self.assertIn('post("/api/pipeline/run"', text)
+        self.assertIn(r'route("/api/pipeline/run"', SERVER.read_text(encoding="utf-8"))
+
+    def test_export_is_a_read(self) -> None:
+        # Exporting is a read: calling it with POST would fail on the service.
+        text = CLI.read_text(encoding="utf-8")
+        self.assertIn('get("/api/pipeline/export"', text)
+
+    def test_search_sends_the_documented_fields(self) -> None:
+        text = SERVER.read_text(encoding="utf-8")
+        shape = text.split("pub struct SearchRequest {", 1)[1].split("}", 1)[0]
+        for field in ("query", "offline", "request_id"):
+            self.assertIn(field, shape, f"SearchRequest lost `{field}`")
+
+
+class ResponseContract(unittest.TestCase):
+    """The fields the CLI renders must exist in the service's answer."""
+
+    def test_answer_fields_are_documented(self) -> None:
+        text = SERVER.read_text(encoding="utf-8")
+        shape = text.split("pub struct SearchResponse {", 1)[1].split("}", 1)[0]
+        for field in ("query", "answer", "citations", "offline", "request_id"):
+            if field == "request_id":
+                continue  # added by the handler, not a struct field
+            self.assertIn(field, shape, f"SearchResponse lost `{field}`")
+        # The handler must add the correlation id the CLI relies on.
+        self.assertIn('value["request_id"] = json!(served);', text)
+
+    def test_error_envelope_fields_are_stable(self) -> None:
+        text = SERVER.read_text(encoding="utf-8")
+        for field in ('"code"', '"message"', '"request_id"'):
+            self.assertIn(field, text, f"the error envelope lost {field}")
+
+
+if __name__ == "__main__":
+    unittest.main()

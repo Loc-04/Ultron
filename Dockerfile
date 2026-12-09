@@ -117,6 +117,30 @@ RUN --mount=type=cache,target=/cargo/registry,sharing=locked \
     ./target/release/ultron --self-test
 
 # ─────────────────────────────────────────────────────────────────────────────
+# The Web client stage.
+#
+# Node is confined to this stage. The host has no node/npm and must not get
+# one: an unsigned toolchain is exactly what Smart App Control blocks. The
+# stage runs `tsc --noEmit` before `vite build`, so a type error fails the
+# image instead of shipping a broken bundle to the browser.
+# ─────────────────────────────────────────────────────────────────────────────
+FROM node:22-alpine AS web-deps
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+FROM web-deps AS web
+WORKDIR /web
+COPY web/tsconfig.json web/vite.config.ts web/index.html ./
+COPY web/src ./src
+RUN npm run build && test -f dist/index.html
+
+# The bundle must be self-contained. A CDN link, an `@import` of a remote
+# font or a remote fetch would make the "offline assets" gate fail on a
+# machine with no network, and would quietly leak a browsing signal.
+RUN if grep -rn 'http://' dist; then echo 'the bundle references a remote origin' >&2; exit 1; fi
+
+# ─────────────────────────────────────────────────────────────────────────────
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -136,6 +160,11 @@ COPY --from=compiled /build/target/release/ultron-server /usr/local/bin/ultron-s
 COPY --from=runtime-libs /runtime-libs /usr/local/lib/ultron
 ENV LD_LIBRARY_PATH=/usr/local/lib/ultron
 ENV ORT_DYLIB_PATH=/usr/local/lib/ultron/libonnxruntime.so
+
+# The compiled client. `ULTRON_WEB_DIR` is what makes the server serve it;
+# without the directory the service is API-only and says so on `/`.
+COPY --from=web /web/dist /app/web/dist
+ENV ULTRON_WEB_DIR=/app/web/dist
 
 ENTRYPOINT ["/usr/local/bin/ultron"]
 CMD ["--self-test"]

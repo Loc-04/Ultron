@@ -232,34 +232,36 @@ def cmd_recall(ctx: CliContext, args: list[str]) -> int:
 
 
 def cmd_pipeline(ctx: CliContext, args: list[str]) -> int:
-    """Forward a corpus pipeline run to the service."""
-    payload = ctx.client.post("/api/pipeline", {"query": " ".join(args).strip()})
-    ctx.emit(payload)
-    return 0
+    """Run the incremental corpus pipeline.
 
-
-def cmd_run(ctx: CliContext, args: list[str]) -> int:
-    """Forward a full pipeline run to the service."""
-    payload = ctx.client.post("/api/run", {"query": " ".join(args).strip()})
+    The service refuses a query-scoped run, because the pipeline works on the
+    whole corpus; passing a query here would only produce an error the user
+    cannot act on. Arguments are therefore rejected explicitly.
+    """
+    if args:
+        print(
+            "pipeline takes no arguments: it runs over the whole corpus",
+            file=sys.stderr,
+        )
+        return EXIT_USAGE
+    payload = ctx.client.post("/api/pipeline/run", {})
     ctx.emit(payload)
     return 0
 
 
 def cmd_export(ctx: CliContext, args: list[str]) -> int:
-    """Forward a corpus export to the service."""
-    path = args[0] if args else None
-    payload = ctx.client.post("/api/export", {"path": path})
-    ctx.emit(payload)
-    return 0
+    """Export the corpus as JSON.
 
-
-def cmd_say(ctx: CliContext, args: list[str]) -> int:
-    """Ask the service to synthesise and speak a text."""
-    text = " ".join(args).strip()
-    if not text:
-        print("say needs a text", file=sys.stderr)
+    The service writes the export itself and returns it; the CLI never writes
+    a file, so a `path` argument would be a promise the service does not keep.
+    """
+    if args:
+        print(
+            "export takes no arguments: the service streams the JSON export",
+            file=sys.stderr,
+        )
         return EXIT_USAGE
-    payload = ctx.client.post("/api/speak", {"text": text})
+    payload = ctx.client.get("/api/pipeline/export")
     ctx.emit(payload)
     return 0
 
@@ -285,10 +287,8 @@ COMMANDS: list[Command] = [
     Command("stop", cmd_stop, "stop the application container and the bridge"),
     Command("search", cmd_search, "run a web search", needs_query=True),
     Command("recall", cmd_recall, "search the collected corpus", needs_query=True),
-    Command("pipeline", cmd_pipeline, "run the corpus pipeline"),
-    Command("run", cmd_run, "run the full pipeline"),
-    Command("export", cmd_export, "export the corpus"),
-    Command("say", cmd_say, "synthesise and speak a text", needs_query=True),
+    Command("pipeline", cmd_pipeline, "run the incremental corpus pipeline"),
+    Command("export", cmd_export, "export the corpus as JSON"),
 ]
 
 USAGE = """Ultron — local-first personal intelligence
@@ -302,10 +302,8 @@ COMMANDS:
     stop                   stop the application container and the bridge
     search "<query>"       run a web search
     recall "<query>"       search the collected corpus
-    pipeline               run the corpus pipeline
-    run                    run the full pipeline
-    export [path]          export the corpus
-    say "<text>"           synthesise and speak a text
+    pipeline               run the incremental corpus pipeline
+    export                 export the corpus as JSON
 
 OPTIONS:
     --json                 print the raw JSON answer
