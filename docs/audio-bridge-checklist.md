@@ -89,9 +89,11 @@ is not a passing speech-quality result.
 
 ## P1 service verification (2026-12-09)
 
-P1 is **10 of 12 rows Passed**. P1-1 (CLI and Web adopting the frozen types)
-and P1-12 (phase commit) are still open; nothing here implies speech, clap or
-playback acceptance.
+P1 is **11 of 12 rows Passed**. P1-1 is the only open row: the Rust types are
+frozen, but the Web client still carries its own hand-written duplicate types
+and the Python CLI still calls four routes that do not exist, so neither
+consumer actually uses the frozen contract. Nothing here implies speech, clap
+or playback acceptance.
 
 Service behaviour established in this phase:
 
@@ -130,9 +132,11 @@ offline search envelope did not match the documented response, and the compose
 file was not mounted into the build container, so the port-policy assertion
 could not read the real declaration.
 
-Still Unverified for this phase: CLI and Web actually consuming the frozen
-types (P1-1), and cancellation/shutdown under real network contention rather
-than a stalled in-process future.
+Still Unverified for this phase: P1-1 alone. Web has no `ng update`-free path to
+the Rust types yet, and `ultron_cli.py` still posts to `/api/pipeline`,
+`/api/run`, `/api/export` and `/api/speak`, none of which exist. Cancellation
+and shutdown are verified against a stalled in-process future and a real
+listener, not against a throttled network fixture.
 
 ## Local test procedure
 
