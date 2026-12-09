@@ -253,7 +253,29 @@ impl ServiceConfig {
     /// [`MIN_TOKEN_LEN`] characters, when `ULTRON_PORT` is not a number, or
     /// when the port is outside the usable range.
     pub fn from_env() -> anyhow::Result<Self> {
-        let token = std::env::var(TOKEN_ENV).unwrap_or_default();
+        Self::from_values(
+            std::env::var(TOKEN_ENV).ok(),
+            std::env::var(PORT_ENV).ok(),
+            std::env::var(HOME_ENV).ok(),
+        )
+    }
+
+    /// The same rules, applied to explicit values.
+    ///
+    /// Split from [`Self::from_env`] so the refusal rules can be tested
+    /// without mutating the process environment, which is global and shared
+    /// with every other test in the binary.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the token is missing, empty or shorter than
+    /// [`MIN_TOKEN_LEN`] characters, or when the port is unusable.
+    pub fn from_values(
+        token: Option<String>,
+        port: Option<String>,
+        home: Option<String>,
+    ) -> anyhow::Result<Self> {
+        let token = token.unwrap_or_default();
         if token.trim().is_empty() {
             anyhow::bail!("{TOKEN_ENV} is not set: the service refuses to start without a token");
         }
@@ -264,8 +286,8 @@ impl ServiceConfig {
             );
         }
 
-        let port = match std::env::var(PORT_ENV) {
-            Ok(raw) if !raw.trim().is_empty() => {
+        let port = match port {
+            Some(raw) if !raw.trim().is_empty() => {
                 let parsed: u16 = raw.trim().parse().map_err(|_| {
                     anyhow::anyhow!("{PORT_ENV} must be a number between 1 and 65535")
                 })?;
@@ -277,8 +299,8 @@ impl ServiceConfig {
             _ => DEFAULT_PORT,
         };
 
-        let home = match std::env::var(HOME_ENV) {
-            Ok(raw) if !raw.trim().is_empty() => std::path::PathBuf::from(raw.trim()),
+        let home = match home {
+            Some(raw) if !raw.trim().is_empty() => std::path::PathBuf::from(raw.trim()),
             _ => crate::paths::resolve_data_dir(),
         };
 
@@ -434,6 +456,18 @@ impl AppState {
         }
     }
 
+    /// Publish a typed progress event for a running job.
+    pub fn emit_progress(&self, request_id: &str, stage: &'static str, query: &str, detail: &str) {
+        debug_assert!(STAGES.contains(&stage), "unknown progress stage: {stage}");
+        self.emit(json!({
+            "type": "query_progress",
+            "request_id": request_id,
+            "stage": stage,
+            "query": query,
+            "detail": detail,
+        }));
+    }
+
     /// Register a job and take a slot from the queue.
     ///
     /// # Errors
@@ -442,6 +476,20 @@ impl AppState {
     /// purpose, so a burst of requests cannot spawn an unbounded number of
     /// searches.
     pub async fn start_job(&self, kind: &'static str, query: Option<String>) -> ApiResult<Job> {
+        self.start_job_named(kind, query, None).await
+    }
+
+    /// Register a job under a caller-supplied identifier.
+    ///
+    /// The identifier is how `/api/cancel` names the job. It becomes part of
+    /// a shared map key, so it is validated here and a duplicate is refused
+    /// rather than silently replacing a running job.
+    pub async fn start_job_named(
+        &self,
+        kind: &'static str,
+        query: Option<String>,
+        requested_id: Option<String>,
+    ) -> ApiResult<Job> {
         if self.stopping.load(Ordering::Relaxed) {
             return Err(ApiError::unavailable("the service is stopping"));
         }
@@ -454,7 +502,10 @@ impl AppState {
         })?;
 
         let counter = self.job_counter.fetch_add(1, Ordering::Relaxed);
-        let request_id = format!("job-{counter}-{}", &uuid_like(counter));
+        let request_id = match requested_id {
+            Some(id) => id,
+            None => format!("job-{counter}-{}", &uuid_like(counter)),
+        };
 
         let job = Job {
             request_id: request_id.clone(),
@@ -466,6 +517,13 @@ impl AppState {
 
         {
             let mut jobs = self.jobs.lock().await;
+            // The identifier is unique among running jobs: a caller that reuses
+            // one must not silently take over somebody else's cancellation.
+            if jobs.contains_key(&request_id) {
+                return Err(ApiError::conflict(
+                    "a running job already uses this request id",
+                ));
+            }
             // The map is bounded: the oldest job is dropped when it is full.
             if jobs.len() >= MAX_TRACKED_JOBS {
                 let oldest = jobs
@@ -715,6 +773,13 @@ pub struct SearchRequest {
     /// Whether the search must stay inside the corpus (no network).
     #[serde(default)]
     pub offline: bool,
+    /// An optional caller-chosen identifier for `/api/cancel`.
+    ///
+    /// It is echoed in the response and is the only handle a client has on a
+    /// running job, so it is part of the request contract rather than an
+    /// implementation detail.
+    #[serde(default)]
+    pub request_id: Option<String>,
 }
 
 /// The body of `/api/recall`.
@@ -778,6 +843,27 @@ pub struct SearchResponse {
     pub stored_units: usize,
     pub offline: bool,
 }
+
+/// A progress event, emitted while a job is running.
+///
+/// The browser renders a stage indicator from this; the shape is part of the
+/// shared contract, so `stage` is a closed set rather than free text. The
+/// wire event is `{"type": "query_progress", ...}` — the tag comes first so a
+/// consumer can dispatch on it before parsing anything else.
+#[derive(Debug, Clone, Serialize)]
+pub struct Progress {
+    /// The job the event belongs to.
+    pub request_id: String,
+    /// The stage, one of [`STAGES`].
+    pub stage: &'static str,
+    /// The query the job is working on.
+    pub query: String,
+    /// A short human-readable detail.
+    pub detail: String,
+}
+
+/// The stages a search passes through.
+pub const STAGES: [&str; 4] = ["dispatch", "fetch", "evidence", "store"];
 
 /// A corpus hit, in the shape the browser expects.
 #[derive(Debug, Clone, Serialize)]
@@ -892,10 +978,28 @@ pub async fn search(
     if query.chars().count() > 2_000 {
         return Err(ApiError::bad_request("the query is too long"));
     }
+    if let Some(id) = request.request_id.as_deref() {
+        if id.trim().is_empty() {
+            return Err(ApiError::bad_request("the request_id must not be empty"));
+        }
+        if id.len() > 64
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(ApiError::bad_request(
+                "the request_id must be at most 64 ASCII letters, digits, '-', '_' or '.'",
+            ));
+        }
+    }
 
-    let job = state.start_job("search", Some(query.clone())).await?;
+    let job = state
+        .start_job_named("search", Some(query.clone()), request.request_id.clone())
+        .await?;
     let request_id = job.request_id.clone();
     let cancelled = job.cancelled.clone();
+    let served = request_id.clone();
+    let reported = served.clone();
 
     let offline = request.offline;
     let state_for_job = state.clone();
@@ -904,20 +1008,29 @@ pub async fn search(
         let outcome = if offline {
             recall_inner(&state_for_job, &query, 20).await
         } else {
+            state_for_job.emit_progress(&reported, "dispatch", &query, "query plan fixed");
             search_inner(&state_for_job, &query, &cancelled).await
         };
         state_for_job.finish_job(&request_id).await;
-        outcome
+        outcome.map(|value| (value, offline))
     });
 
     // Wait for the job, but keep answering the cancellation of the caller.
-    match handle.await {
-        Ok(Ok(value)) => Ok(Json(value)),
-        Ok(Err(error)) => Err(error),
-        Err(join_error) => Err(ApiError::internal(format!(
-            "the search task failed: {join_error}"
-        ))),
-    }
+    let (value, offline) = match handle.await {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(error)) => return Err(error),
+        Err(join_error) => {
+            return Err(ApiError::internal(format!(
+                "the search task failed: {join_error}"
+            )));
+        }
+    };
+    // One envelope for both channels: a corpus hit and a web answer are
+    // different payloads under the same documented `offline` contract.
+    let mut value = value;
+    value["request_id"] = json!(served);
+    value["offline"] = json!(offline);
+    Ok(Json(value))
 }
 
 /// Drop all owned downstream futures promptly when the job is cancelled.

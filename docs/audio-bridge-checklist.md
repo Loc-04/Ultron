@@ -87,31 +87,52 @@ builds/tests in Docker, and records the observed results. The user supplies a
 known spoken phrase for an accuracy check. Empty recognition of near-silent audio
 is not a passing speech-quality result.
 
-## P1 service verification (2026-12-08, in progress)
+## P1 service verification (2026-12-09)
 
-P1 is not accepted yet. The service now returns ASR/TTS failure reasons in
-readiness, normalizes HTTP errors with a server-generated request identifier,
-shares the online search path with voice, cancels owned downstream futures,
-and closes the listener on `/api/stop`. Search ingestion is transactional and
-checks cancellation before committing. Recall also participates in admission
-limits. Repeated job cleanup cannot increase capacity beyond its configured bound.
+P1 is **10 of 12 rows Passed**. P1-1 (CLI and Web adopting the frozen types)
+and P1-12 (phase commit) are still open; nothing here implies speech, clap or
+playback acceptance.
 
-Observed verification:
+Service behaviour established in this phase:
 
-- Readiness failure/recovery and malformed JSON error envelopes passed.
-- The real loopback HTTP stop test passed: listener closed and a sentinel row
-  survived reopening the isolated database.
-- A stalled-future cancellation test passed within a 250 ms deadline.
-- The 13 server tests passed ten consecutive runs before the final origin-policy change.
-- Library and corpus regression suites passed during development.
-- The first offline gate failed solely because its newly added P1 HTTP target
-  had not yet been created. Build, library, protocol, corpus, self-test and
-  benchmarks passed; a complete gate must be rerun after integration.
+- readiness reports `asr_error` / `tts_error` and says the models have not been
+  checked yet before the load attempt runs, instead of a bare `degraded`;
+- every HTTP error, including extractor failures on malformed JSON, carries an
+  `x-request-id` header and the same `error.code` / `error.message` /
+  `error.request_id` envelope;
+- `/api/search` returns `request_id` and `offline`, so a client finally has a
+  handle for `/api/cancel`; a caller-supplied id is validated, echoed, and a
+  duplicate while the job is running is a `409` rather than a silent takeover;
+- offline search answers in the same envelope as online search and writes
+  nothing;
+- voice search runs through the same bounded job path and the same
+  `search_inner` as HTTP, so cancellation and storage behave identically;
+- owned network futures are dropped on cancellation instead of finishing in
+  the background; ingestion is transactional and rolls back if cancellation
+  arrives before commit; a storage failure is an error, not a warning-then-success;
+- `/api/stop` cancels active jobs, and the listener and both WebSocket loops
+  close through graceful shutdown; data survives a reopen;
+- typed `Progress` events (`query_progress`) with a closed stage set now exist
+  and are emitted by the service rather than only declared in the Web client.
 
-Still unverified: full shared schema acceptance, cancellation during real fixture
-network/DB contention, shutdown under active fixture work, HTTP integration
-repeated ten times, and phase commit/push. No real speech, clap or playback
-acceptance is implied by these service checks.
+Measured verification:
+
+| Check | Command | Observed |
+|---|---|---|
+| P1 HTTP suite | `cargo test --no-default-features --test p1_service_http` | 15 passed, 0 failed |
+| Flakiness | same target, 10 consecutive runs | 15/15 each run, no flake |
+| Library | `cargo test --no-default-features --lib` | 181 passed |
+| Corpus | `cargo test --no-default-features --test l2_corpus_pipeline` | 10 passed |
+| Full gate | `scripts/verify.sh` | GATE PASSED, all 8 steps, 42 s |
+
+Two defects were found by the new tests and fixed rather than waived: the
+offline search envelope did not match the documented response, and the compose
+file was not mounted into the build container, so the port-policy assertion
+could not read the real declaration.
+
+Still Unverified for this phase: CLI and Web actually consuming the frozen
+types (P1-1), and cancellation/shutdown under real network contention rather
+than a stalled in-process future.
 
 ## Local test procedure
 

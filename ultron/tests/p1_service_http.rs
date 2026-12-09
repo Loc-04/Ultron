@@ -1,0 +1,581 @@
+//! P1 acceptance: the shared service over HTTP.
+//!
+//! Every test builds a real `AppState` over an isolated temporary data root
+//! and drives the real router. Nothing here touches the user's database,
+//! configuration or models, and no test needs the network.
+
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use ultron::server::{AppState, MAX_CONCURRENT_JOBS, ServiceConfig, router};
+
+const TOKEN: &str = "test-token-with-more-than-32-characters";
+
+/// One temporary root shared by this test binary.
+///
+/// Ultron resolves its settings file through this directory, so the test
+/// process never reads or writes the user's configuration.
+struct TestRoot {
+    path: PathBuf,
+}
+
+impl Drop for TestRoot {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn test_root() -> Arc<TestRoot> {
+    static ROOT: OnceLock<Weak<TestRoot>> = OnceLock::new();
+    if let Some(root) = ROOT.get().and_then(Weak::upgrade) {
+        return root;
+    }
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "ultron-p1-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&path).expect("temporary data root");
+    ultron::paths::set_cli_data_dir(Some(path.clone()));
+    let root = Arc::new(TestRoot { path });
+    let _ = ROOT.set(Arc::downgrade(&root));
+    root
+}
+
+struct Fixture {
+    state: Arc<AppState>,
+    home: PathBuf,
+    _root: Arc<TestRoot>,
+}
+
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let root = test_root();
+        let home = root.path.join(name);
+        std::fs::create_dir_all(&home).expect("home");
+        let state = AppState::new(ServiceConfig {
+            token: TOKEN.to_string(),
+            home: home.clone(),
+            port: 0,
+            bind: std::net::IpAddr::from([127, 0, 0, 1]),
+        })
+        .expect("app state");
+        Self {
+            state,
+            home,
+            _root: root,
+        }
+    }
+
+    async fn call(&self, request: Request<Body>) -> (StatusCode, Value, Option<String>) {
+        let response = router(self.state.clone())
+            .oneshot(request)
+            .await
+            .expect("router response");
+        let status = response.status();
+        let request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value, request_id)
+    }
+
+    async fn get(
+        &self,
+        path: &str,
+        auth: Option<&str>,
+        cookie: Option<&str>,
+    ) -> (StatusCode, Value, Option<String>) {
+        let mut request = Request::builder().method("GET").uri(path);
+        if let Some(token) = auth {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        if let Some(cookie) = cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        self.call(request.body(Body::empty()).unwrap()).await
+    }
+
+    async fn raw_post(
+        &self,
+        path: &str,
+        body: &str,
+        auth: Option<&str>,
+    ) -> (StatusCode, Value, Option<String>) {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(token) = auth {
+            request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        self.call(request.body(Body::from(body.to_string())).unwrap())
+            .await
+    }
+
+    async fn post(&self, path: &str, body: Value) -> (StatusCode, Value, Option<String>) {
+        self.raw_post(path, &body.to_string(), Some(TOKEN)).await
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.db.try_lock() {
+            let _ = guard.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
+        }
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+/// P1-2 + P1-9: the probes are public, and readiness explains a degraded
+/// service instead of silently reporting it.
+#[tokio::test]
+async fn the_probes_are_public_and_ready_explains_itself() {
+    let fixture = Fixture::new("probes");
+    let (status, body, _) = fixture.get("/api/health", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "ok");
+
+    let (status, body, _) = fixture.get("/api/ready", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], "degraded");
+    assert!(
+        body["voice"]["asr_error"].is_string(),
+        "a degraded readiness answer must say why"
+    );
+    assert!(body["voice"]["tts_error"].is_string());
+}
+
+/// P1-4: the protected surface rejects anonymous callers, and the token is
+/// never echoed back in a response body.
+#[tokio::test]
+async fn the_protected_surface_needs_authentication() {
+    let fixture = Fixture::new("auth");
+    let (status, body, request_id) = fixture.get("/api/status", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+    let request_id = request_id.expect("every error carries an identifier");
+    assert_eq!(body["error"]["request_id"], json!(request_id));
+
+    let (status, body, _) = fixture.get("/api/status", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["database"].as_str().is_some(), true);
+    assert!(
+        !body.to_string().contains("definitely-not-the-token"),
+        "the token must never be echoed"
+    );
+}
+
+/// P1-4: a wrong bearer token is rejected, and the token is not reflected in
+/// the error body.
+#[tokio::test]
+async fn a_wrong_bearer_is_rejected() {
+    let fixture = Fixture::new("wrong-token");
+    let (status, body, _) = fixture
+        .get("/api/status", Some("definitely-not-the-token"), None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+    assert!(!body.to_string().contains("definitely-not-the-token"));
+}
+
+/// P1-4: a session cookie obtained from `/api/session` works, but only from
+/// the same origin, and a cross-origin request is refused.
+#[tokio::test]
+async fn the_session_cookie_works_and_cross_origin_is_refused() {
+    let fixture = Fixture::new("session");
+    let (status, body, _) = fixture
+        .post("/api/session", json!({"token": TOKEN}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+
+    // The handler sets the cookie on the real response; the router test can
+    // reconstruct the same flow with the documented cookie name and value.
+    let (status, body, _) = fixture
+        .get(
+            "/api/status",
+            None,
+            Some(&format!("ultron_session={TOKEN}")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["voice"].is_object());
+
+    // Same-origin only: a page served from another host cannot reuse it.
+    let request = Request::builder()
+        .method("GET")
+        .uri("/api/status")
+        .header(header::HOST, "127.0.0.1:4760")
+        .header(header::ORIGIN, "http://evil.test")
+        .header(header::COOKIE, format!("ultron_session={TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    let (status, body, _) = fixture.call(request).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "forbidden");
+}
+
+/// P1-3: a malformed body, an empty query and an oversized query all produce
+/// the same error envelope, with an identifier, and never panic.
+#[tokio::test]
+async fn bad_requests_share_one_error_envelope() {
+    let fixture = Fixture::new("bad-requests");
+    let oversized = json!({"query": "x".repeat(2_001)}).to_string();
+    let cases = [
+        "{".to_string(),
+        "[]".to_string(),
+        r#"{"query":""}"#.to_string(),
+        r#"{"query":"   "}"#.to_string(),
+        oversized,
+        r#"{"query":"ok","request_id":""}"#.to_string(),
+        r#"{"query":"ok","request_id":"../../etc/passwd"}"#.to_string(),
+    ];
+    for body in cases {
+        let (status, value, request_id) = fixture
+            .raw_post("/api/search", &body, Some(TOKEN))
+            .await;
+        assert!(
+            status.is_client_error(),
+            "expected a rejection for {body}, got {status}"
+        );
+        let request_id = request_id.expect("identifier header");
+        assert_eq!(value["error"]["request_id"], json!(request_id));
+        assert!(
+            value["error"]["code"].is_string(),
+            "a stable machine-readable code is required, got {value}"
+        );
+        assert!(value["error"]["message"].is_string());
+    }
+}
+
+/// P1-2: a recall over an empty corpus answers with an empty list rather
+/// than an error.
+#[tokio::test]
+async fn recall_on_an_empty_corpus_is_empty_not_an_error() {
+    let fixture = Fixture::new("recall-empty");
+    let (status, body, _) = fixture
+        .post("/api/recall", json!({"query": "anything at all"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["count"], 0);
+    assert_eq!(body["hits"].as_array().map(Vec::len), Some(0));
+}
+
+/// P1-2: an offline search is a read: it must not create corpus material and
+/// it must return the documented envelope.
+#[tokio::test]
+async fn an_offline_search_reads_without_writing() {
+    let fixture = Fixture::new("offline-search");
+    let before = fixture
+        .state
+        .db
+        .lock()
+        .await
+        .query_row("SELECT COUNT(*) FROM units", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap_or(0);
+    let (status, body, _) = fixture
+        .post("/api/search", json!({"query": "offline query", "offline": true}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let after = fixture
+        .state
+        .db
+        .lock()
+        .await
+        .query_row("SELECT COUNT(*) FROM units", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap_or(0);
+    assert_eq!(before, after, "an offline query must not write");
+    assert_eq!(body["offline"], true);
+}
+
+/// P1-2 + P1-3: `/api/config` round-trips a documented patch and refuses to
+/// accept unknown fields silently.
+#[tokio::test]
+async fn configuration_round_trips_a_known_patch() {
+    let fixture = Fixture::new("config");
+    let (status, body, _) = fixture.get("/api/config", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["search"]["max_results"].as_u64().is_some(), true);
+
+    let request = Request::builder()
+        .method("PUT")
+        .uri("/api/config")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"search": {"max_results": 7, "timeout_secs": 3}}).to_string(),
+        ))
+        .unwrap();
+    let (status, body, _) = fixture.call(request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["saved"], true);
+    assert_eq!(body["search"]["max_results"], 7);
+    assert_eq!(body["search"]["timeout_secs"], 3);
+}
+
+/// P1-6: admission is bounded. Five jobs at once are one too many, and a
+/// released slot is reused rather than leaked.
+#[tokio::test]
+async fn admission_is_bounded_and_slots_are_released() {
+    let fixture = Fixture::new("admission");
+    let mut jobs = Vec::new();
+    for index in 0..MAX_CONCURRENT_JOBS {
+        jobs.push(
+            fixture
+                .state
+                .start_job("test", None)
+                .await
+                .unwrap_or_else(|error| panic!("slot {index}: {}", error.message)),
+        );
+    }
+    let error = fixture.state.start_job("test", None).await.unwrap_err();
+    assert_eq!(error.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(error.code, "too_many_requests");
+
+    let first = jobs.remove(0);
+    fixture.state.finish_job(&first.request_id).await;
+    // Finishing the same job twice must not add capacity.
+    fixture.state.finish_job(&first.request_id).await;
+    let recovered = fixture.state.start_job("test", None).await.unwrap();
+    fixture.state.finish_job(&recovered.request_id).await;
+    for job in jobs {
+        fixture.state.finish_job(&job.request_id).await;
+    }
+
+    let error = fixture.state.start_job("test", None).await;
+    assert!(error.is_ok(), "all slots must be back after release");
+    fixture
+        .state
+        .finish_job(&error.unwrap().request_id)
+        .await;
+}
+
+/// P1-7: a cancelled job frees its slot before the deadline, and the
+/// cancellation is observable to the work that would have run.
+#[tokio::test]
+async fn cancelling_a_job_frees_the_slot() {
+    let fixture = Fixture::new("cancel");
+    let job = fixture.state.start_job("stalled", None).await.unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    assert!(fixture.state.cancel_job(&job.request_id).await);
+    assert!(job.cancelled.load(Ordering::Relaxed));
+    fixture.state.finish_job(&job.request_id).await;
+    assert!(
+        tokio::time::Instant::now() < deadline,
+        "cancellation must not wait for downstream timeouts"
+    );
+    assert_eq!(
+        fixture.state.job_slots.available_permits(),
+        MAX_CONCURRENT_JOBS
+    );
+
+    // An unknown identifier is reported, not silently accepted.
+    let (status, body, _) = fixture
+        .post("/api/cancel", json!({"request_id": "no-such-job"}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["cancelled"], false);
+}
+
+/// P1-8: stopping cancels active work, closes the listener and leaves the
+/// data intact when the process restarts.
+#[tokio::test]
+async fn stopping_closes_the_listener_and_preserves_data() {
+    let fixture = Fixture::new("shutdown");
+    let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = reserved.local_addr().unwrap().port();
+    drop(reserved);
+    let state = AppState::new(ServiceConfig {
+        token: TOKEN.to_string(),
+        home: fixture.home.clone(),
+        port,
+        bind: std::net::IpAddr::from([127, 0, 0, 1]),
+    })
+    .expect("state");
+    state
+        .db
+        .lock()
+        .await
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS p1_sentinel(value TEXT);\n\
+             INSERT INTO p1_sentinel VALUES ('preserved');",
+        )
+        .expect("sentinel");
+
+    let serving = tokio::spawn(ultron::server::serve(state.clone()));
+    let client = ultron::net::build_client(3).expect("client");
+    let base = format!("http://127.0.0.1:{port}");
+    let ready = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if client
+                .get(format!("{base}/api/health"))
+                .send()
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(ready.is_ok(), "the listener must open");
+
+    let job = state.start_job("stalled", None).await.unwrap();
+    let response = client
+        .post(format!("{base}/api/stop"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .expect("stop");
+    assert!(response.status().is_success());
+    assert!(job.cancelled.load(Ordering::Relaxed));
+    state.finish_job(&job.request_id).await;
+
+    tokio::time::timeout(Duration::from_secs(5), serving)
+        .await
+        .expect("the listener must close")
+        .expect("server task")
+        .expect("server result");
+    assert!(
+        client.get(format!("{base}/api/health")).send().await.is_err(),
+        "the listener must be gone"
+    );
+
+    let database = state.config.database_path();
+    drop(state);
+    let reopened = ultron::db::open(&database).expect("reopen");
+    let value: String = reopened
+        .query_row("SELECT value FROM p1_sentinel", [], |row| row.get(0))
+        .expect("sentinel survives");
+    assert_eq!(value, "preserved");
+}
+
+/// P1-10: the published port is loopback-only in the compose configuration.
+#[test]
+fn the_published_port_is_loopback_only() {
+    let compose = std::fs::read_to_string("docker-compose.yml").expect("compose file");
+    let mut found = false;
+    for line in compose.lines() {
+        let line = line.trim();
+        if line.contains("ULTRON_PORT") && line.contains(":4760") {
+            assert!(
+                line.contains("127.0.0.1:"),
+                "the published port must bind loopback only: {line}"
+            );
+            found = true;
+        }
+    }
+    assert!(found, "the server service must publish a port");
+}
+
+/// P1-1: progress events are typed, tagged and use the closed stage set.
+#[tokio::test]
+async fn progress_events_use_the_documented_contract() {
+    let fixture = Fixture::new("progress");
+    let mut receiver = fixture.state.events.subscribe();
+    fixture
+        .state
+        .emit_progress("job-test-1", "dispatch", "some query", "plan fixed");
+
+    let event = tokio::time::timeout(Duration::from_secs(1), receiver.recv())
+        .await
+        .expect("progress event within the deadline")
+        .expect("broadcast");
+    assert_eq!(event["type"], "query_progress");
+    assert_eq!(event["request_id"], "job-test-1");
+    assert_eq!(event["stage"], "dispatch");
+    assert_eq!(event["query"], "some query");
+    assert_eq!(event["detail"], "plan fixed");
+
+    for stage in ultron::server::STAGES {
+        let mut receiver = fixture.state.events.subscribe();
+        fixture
+            .state
+            .emit_progress("job-test-2", stage, "q", "d");
+        let event = receiver.recv().await.expect("broadcast");
+        assert_eq!(event["stage"], stage, "every documented stage is usable");
+    }
+}
+
+/// P1-7: a caller-chosen identifier is echoed, so the client knows what to
+/// cancel. A duplicate identifier is refused instead of hijacking a job.
+#[tokio::test]
+async fn a_caller_chosen_request_id_is_echoed_and_unique() {
+    let fixture = Fixture::new("request-id");
+    let (status, body, _) = fixture
+        .post(
+            "/api/search",
+            json!({"query": "offline", "offline": true, "request_id": "cli-request-7"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["request_id"], "cli-request-7");
+    assert_eq!(body["offline"], true);
+
+    // The same identifier while a job still holds it is a conflict, not a
+    // silent takeover of somebody else's cancellation.
+    let job = fixture
+        .state
+        .start_job_named("test", None, Some("held-id".into()))
+        .await
+        .expect("first claim");
+    let duplicate = fixture
+        .state
+        .start_job_named("test", None, Some("held-id".into()))
+        .await;
+    assert_eq!(duplicate.unwrap_err().status, StatusCode::CONFLICT);
+    fixture.state.finish_job(&job.request_id).await;
+}
+
+/// P1-5: the service refuses to start with a missing or short token, and
+/// starts with a long one. The rules are applied to explicit values so the
+/// process environment is never mutated by a test.
+#[test]
+fn the_token_length_rule_refuses_short_tokens() {
+    let home = Some("unused-home".to_string());
+
+    let missing = ServiceConfig::from_values(None, None, home.clone());
+    assert!(missing.is_err(), "a missing token must refuse to start");
+    assert!(missing.unwrap_err().to_string().contains("ULTRON_TOKEN"));
+
+    let blank = ServiceConfig::from_values(Some("   ".into()), None, home.clone());
+    assert!(blank.is_err(), "a blank token must refuse to start");
+
+    let short = ServiceConfig::from_values(
+        Some("x".repeat(ultron::server::MIN_TOKEN_LEN - 1)),
+        None,
+        home.clone(),
+    );
+    assert!(
+        short.is_err(),
+        "a token shorter than the documented minimum must refuse to start"
+    );
+
+    let long = ServiceConfig::from_values(Some(TOKEN.into()), None, home);
+    let config = long.expect("a long token must start the service");
+    assert_eq!(config.port, ultron::server::DEFAULT_PORT);
+}

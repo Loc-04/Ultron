@@ -30,6 +30,10 @@ services:
       - ./ultron/tests:/build/tests
       - ./ultron/examples:/build/examples
       - ./scripts:/build/scripts
+      # The service tests assert the published port policy, which is declared
+      # in the compose file. It is mounted read-only so those tests check the
+      # real declaration rather than a copy.
+      - ./docker-compose.yml:/build/docker-compose.yml:ro
       # Cargo's registry cache and the target directory persist between
       # runs, so a rebuild only recompiles what actually changed.
       - cargo-cache:/usr/local/cargo/registry
