@@ -1,6 +1,6 @@
 ﻿# Ultron
 
-> **Delivery status — 2026-12-06.**
+> **Delivery status — 2026-12-10.**
 >
 > The CLI + Web GUI delivery is **in progress**. The service, the launcher,
 > the audio bridge and the CLI exist and are exercised by the automated
@@ -42,7 +42,7 @@ Rust · Windows + Docker · MIT
 | Windows launcher + audio bridge | Implemented | `scripts/ultron_launcher.py`, `scripts/ultron_audio_bridge.py` |
 | One-command `rusty-ultron` startup | **Not accepted** | The launcher code exists; the daily startup has not been accepted |
 | CLI (`rusty-ultron <command>`) | Implemented | Thin HTTP forwarder in `scripts/ultron_cli.py` |
-| Web GUI (`web/`) | **Not delivered** | Scaffolding only — see [Web GUI](#8-web-gui) |
+| Web GUI (`web/`) | Implemented; acceptance in progress | Search, Recall, Dashboard and Status; built in Docker and served by Rust — see [Web GUI](#8-web-gui) |
 | Offline models | Installed, English only | See [Models](#5-models) |
 | Verification gate | `scripts/verify.sh` | The command that answers "is this build good?" |
 | Real clap, real speech, real audio out | **Unverified** | Requires the user with hardware |
@@ -186,7 +186,7 @@ endpoints, and it is the only component that performs a decision.
 | `/api/pipeline/run` | POST | bearer | Run the maintenance pipeline |
 | `/api/dashboard` | GET | bearer | The activity dashboard |
 | `/api/pipeline/export` | GET | bearer | Export the corpus |
-| `/api/session` | POST | bearer | Exchange the token for a session cookie |
+| `/api/session` | POST | token in JSON body | Bootstrap a session cookie; validates token and origin |
 | `/api/events` | GET (WS) | bearer | The event stream |
 | `/api/audio` | GET (WS) | bearer | The Python audio bridge |
 
@@ -237,13 +237,16 @@ python scripts/ultron_cli.py search "what is rust" --json
 
 ### The Web GUI — `web/`
 
-A TypeScript/Vite single-page client. The server exposes
-`ULTRON_WEB_DIR` for a built bundle, and `web/` currently holds the
-project scaffolding and the API type layer (`web/src/api/`).
+A TypeScript/Vite single-page client with Search, Recall, Dashboard and
+Status views. The runtime image builds the bundle inside Docker and serves
+it through the Rust service using `ULTRON_WEB_DIR`; no host Node install is
+required. Paste the service token into the gate to establish an HttpOnly
+session cookie.
 
-> **Status: not delivered.** The GUI is not yet a usable interface and is
-> not part of the accepted delivery. Do not treat the presence of `web/` as
-> a finished feature.
+> **Status: implemented; full P5 acceptance remains open.** Packaged-service
+> browser checks cover sign-in, tabs, status, dashboard, empty recall and
+> refresh recovery. They do not establish live answer quality, populated
+> CLI/Web parity, cancellation or audio playback acceptance.
 
 ---
 
@@ -376,9 +379,11 @@ unverified and need the user.
 The Web GUI is a TypeScript/Vite single-page client under `web/`. The
 server can serve a built bundle from `ULTRON_WEB_DIR`.
 
-It is **not delivered**. The scaffolding and the API type layer are in
-place; the interface itself is not, and it has not been accepted. The
-checklist states plainly that the Web GUI has not been accepted.
+The interface is implemented and included in the runtime image. The
+browser runner `scripts/check_web_client.py --url <service-url> --token-env
+<variable-name>` checks the real packaged service with an isolated browser
+profile. Full P5 acceptance remains open; see the checklist for measured
+evidence and remaining cases.
 
 ---
 
@@ -512,7 +517,7 @@ Ultron/
 |   |   `-- bin/ultron-server.rs
 |   |-- tests/                  <- the L2 behaviour suite
 |   `-- examples/               <- the audio_worker protocol example
-|-- web/                        <- the Web GUI client (not delivered)
+|-- web/                        <- the packaged Web GUI client (acceptance in progress)
 |-- scripts/
 |   |-- ultron_launcher.py       <- the one-command launcher
 |   |-- ultron_audio_bridge.py  <- the continuous microphone bridge

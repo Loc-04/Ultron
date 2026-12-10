@@ -2470,11 +2470,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_probes_are_public() {
+    fn only_probes_and_session_bootstrap_are_public() {
         assert!(is_public_path("/api/health"));
         assert!(is_public_path("/api/ready"));
+        assert!(is_public_path("/api/session"));
         assert!(!is_public_path("/api/status"));
-        assert!(!is_public_path("/api/session"));
         assert!(!is_public_path("/api/events"));
         assert!(!is_public_path("/api/audio"));
     }

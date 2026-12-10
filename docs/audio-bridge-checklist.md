@@ -138,6 +138,42 @@ the Rust types yet, and `ultron_cli.py` still posts to `/api/pipeline`,
 and shutdown are verified against a stalled in-process future and a real
 listener, not against a throttled network fixture.
 
+## Service and packaged Web follow-up (2026-12-10)
+
+This section supersedes the older CLI/Web implementation gaps above; it does
+not close P1-1 or the full P5 gate.
+
+- The CLI now calls `POST /api/pipeline/run` and `GET /api/pipeline/export`;
+  unsupported `run` and `say` commands are no longer advertised.
+- The Web interface now includes Search, Recall, Dashboard and Status. Its
+  TypeScript/Vite bundle is built inside Docker and packaged with the Rust
+  service. No Node installation on Windows is required.
+- `/api/session` bypasses bearer middleware so a browser can bootstrap, but
+  the handler still validates the JSON-body token and origin. The stale unit
+  assertion that required this route to be private has been corrected.
+- `docker compose run --rm build bash -c 'bash scripts/verify.sh'` passed all
+  nine steps, exit 0, 111 seconds: release build, headless target check,
+  library, audio protocol, corpus, HTTP, CLI contract, self-test and benchmarks.
+  The gate suppresses successful test details, so no per-suite test counts
+  are inferred from this run. All mutable test data used a temporary root.
+- An initial invocation with `bash -lc` failed six Rust steps because the
+  Debian login shell removed Cargo from PATH. The toolchain was present;
+  rerunning with the documented non-login shell fixed the invocation.
+- `docker build --target runtime -t ultron-server:local .` completed, exit 0,
+  in 181 seconds. The browser check against that freshly built image passed
+  13/13 assertions, exit 0: bundle serving, same-origin assets, usable session
+  cookie, four tabs, status/model availability, dashboard, empty recall and
+  cookie recovery after refresh. The probe used a RAM-backed `/data`, a new
+  ephemeral token, and loopback port 14760; no user database/models mounted.
+  These assertions do not establish populated result parity or live search.
+
+Still open: populated CLI/Web result parity, a shared contract without manual
+type drift, live search/cancellation under network contention, playback
+control, the complete P5 error/reconnect matrix, and P2 launcher acceptance.
+Recall over HTTP currently uses lexical retrieval; full hybrid acceptance is
+not established. Real clap, English ASR quality and audibility remain
+Unverified. No SAC settings or user data were changed.
+
 ## Local test procedure
 
 Run from the repository root with Docker Desktop running. The Python virtual
