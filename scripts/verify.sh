@@ -97,7 +97,7 @@ step "audio protocol tests" cargo test --locked --no-default-features --example 
 
 # --- 3. The behaviour tests ---------------------------------------------
 step "L2 behaviour tests" cargo test --locked --no-default-features --test l2_corpus_pipeline
-step "P1 service HTTP tests" cargo test --locked --no-default-features --test p1_service_http
+step "P1 service HTTP tests" cargo test --locked --no-default-features --test p1_service_http --test search_response_contract
 step "CLI and API contract" python3 scripts/test_cli_contract.py
 
 # --- 4. The self-test ---------------------------------------------------

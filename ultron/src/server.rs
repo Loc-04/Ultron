@@ -857,12 +857,43 @@ pub struct SearchResponse {
     pub answer: String,
     pub citations: Vec<SearchHit>,
     pub evidence: Vec<crate::search::Evidence>,
+    pub comparisons: Vec<crate::search::EvidenceComparison>,
     pub sub_queries: Vec<String>,
     pub elapsed_ms: u128,
     pub engines_used: Vec<String>,
     pub engines_failed: Vec<String>,
     pub stored_units: usize,
     pub offline: bool,
+}
+
+impl SearchResponse {
+    /// Project an engine answer into the shared HTTP/voice payload without
+    /// dropping structured evidence or source comparisons.
+    pub fn from_answer(query: String, answer: crate::search::Answer, stored_units: usize) -> Self {
+        Self {
+            query,
+            answer: answer.text,
+            citations: answer
+                .citations
+                .into_iter()
+                .map(|hit| SearchHit {
+                    title: hit.title,
+                    url: hit.url,
+                    snippet: hit.snippet,
+                    source: hit.source,
+                    score: hit.score,
+                })
+                .collect(),
+            evidence: answer.evidence,
+            comparisons: answer.comparisons,
+            sub_queries: answer.sub_queries,
+            elapsed_ms: answer.elapsed_ms,
+            engines_used: answer.engines_used,
+            engines_failed: answer.engines_failed,
+            stored_units,
+            offline: false,
+        }
+    }
 }
 
 /// A progress event, emitted while a job is running.
@@ -1117,40 +1148,19 @@ async fn search_inner(
     let stored = stored
         .map_err(|error| ApiError::internal(format!("the storage task failed: {error}")))?;
 
-    let citations: Vec<SearchHit> = answer
-        .citations
-        .iter()
-        .map(|citation| SearchHit {
-            title: citation.title.clone(),
-            url: citation.url.clone(),
-            snippet: citation.snippet.clone(),
-            source: citation.source.clone(),
-            score: citation.score,
-        })
-        .collect();
-
     let stored_units = stored.report.inserted;
+    let citation_count = answer.citations.len();
 
     state.emit(json!({
         "type": "search",
         "query": query,
-        "citations": citations.len(),
+        "citations": citation_count,
         "elapsed_ms": answer.elapsed_ms,
         "stored_units": stored_units,
     }));
 
-    serde_json::to_value(SearchResponse {
-        query: query.to_string(),
-        answer: answer.text,
-        citations,
-        evidence: answer.evidence,
-        sub_queries: answer.sub_queries,
-        elapsed_ms: answer.elapsed_ms,
-        engines_used: answer.engines_used,
-        engines_failed: answer.engines_failed,
-        stored_units,
-        offline: false,
-    }).map_err(|error| ApiError::internal(format!("the answer could not be encoded: {error}")))
+    serde_json::to_value(SearchResponse::from_answer(query.to_string(), answer, stored_units))
+        .map_err(|error| ApiError::internal(format!("the answer could not be encoded: {error}")))
 }
 
 /// `POST /api/recall` — a reverse search over the corpus.

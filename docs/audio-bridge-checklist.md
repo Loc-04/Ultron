@@ -174,6 +174,22 @@ Recall over HTTP currently uses lexical retrieval; full hybrid acceptance is
 not established. Real clap, English ASR quality and audibility remain
 Unverified. No SAC settings or user data were changed.
 
+## Search response contract follow-up (2026-12-11)
+
+- Found and fixed two populated-response defects: the HTTP projection dropped
+  `comparisons`, and Rust serialized relation names as PascalCase while the Web
+  adapter expects snake_case. The shared HTTP/voice projection now preserves
+  comparisons. Deserialization still accepts legacy PascalCase names.
+- Added `search_response_contract` to the existing P1 verification step. Its
+  regressions cover a nonempty comparison payload and all five relation names,
+  including legacy reads. This is a projection/serialization test, not browser
+  or live-network acceptance.
+- `docker compose run --rm build bash -c 'bash scripts/verify.sh'` passed all
+  nine steps, exit 0, 63 seconds, using temporary mutable data. The first focused
+  test exposed the relation-name defect; it was fixed before the full gate.
+- P1-1 remains open: generated/shared types and populated CLI/Web acceptance
+  have not been established. P2 and device acceptance remain open as above.
+
 ## Local test procedure
 
 Run from the repository root with Docker Desktop running. The Python virtual

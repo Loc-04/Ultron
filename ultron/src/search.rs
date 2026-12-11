@@ -529,16 +529,22 @@ impl Evidence {
 /// and, where two of them disagree, says so — attributing the difference
 /// to the specific sentences that carry it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EvidenceRelation {
     /// The two statements agree.
+    #[serde(alias = "Agree")]
     Agree,
     /// The two statements disagree on a number.
+    #[serde(alias = "NumericDifference")]
     NumericDifference,
     /// One source asserts the opposite of the other.
+    #[serde(alias = "NegationDifference")]
     NegationDifference,
     /// The two statements are about different periods or versions.
+    #[serde(alias = "TimeContextDifference")]
     TimeContextDifference,
     /// The two statements cannot be compared (different units, no numbers).
+    #[serde(alias = "NotComparable")]
     NotComparable,
 }
 
