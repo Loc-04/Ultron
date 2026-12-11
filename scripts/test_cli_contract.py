@@ -13,6 +13,12 @@ from __future__ import annotations
 
 import re
 import unittest
+import contextlib
+import io
+import json
+from unittest.mock import Mock
+
+from ultron_cli import CliContext, cmd_search, cmd_recall
 from pathlib import Path
 
 SCRIPT_FILE = Path(__file__).resolve()
@@ -121,6 +127,43 @@ class ResponseContract(unittest.TestCase):
         text = SERVER.read_text(encoding="utf-8")
         for field in ('"code"', '"message"', '"request_id"'):
             self.assertIn(field, text, f"the error envelope lost {field}")
+
+
+class PopulatedConsumerBehavior(unittest.TestCase):
+    """Exercise commands, not source-text matches, with populated payloads."""
+
+    def test_search_json_preserves_evidence_and_comparisons(self) -> None:
+        payload = {
+            "answer": "Sources differ.",
+            "citations": [{"title": "A", "url": "https://a.test"}],
+            "evidence": [{"id": "e1", "excerpt": "10 items"}],
+            "comparisons": [{"left_id": "e1", "right_id": "e2",
+                             "relation": "numeric_difference", "left_value": 10,
+                             "right_value": 12}],
+            "request_id": "fixture-1", "offline": False,
+        }
+        client = Mock()
+        client.post.return_value = payload
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = cmd_search(CliContext(client=client, as_json=True), ["items"])
+        self.assertEqual(result, 0)
+        client.post.assert_called_once_with("/api/search", {"query": "items"})
+        self.assertEqual(json.loads(output.getvalue()), payload)
+
+    def test_recall_json_preserves_populated_hits(self) -> None:
+        payload = {"query": "items", "count": 1, "hits": [
+            {"id": 7, "title": "A", "body": "Stored text", "origin_query": "items",
+             "url": "https://a.test", "score": 0.5}
+        ]}
+        client = Mock()
+        client.post.return_value = payload
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = cmd_recall(CliContext(client=client, as_json=True), ["items"])
+        self.assertEqual(result, 0)
+        client.post.assert_called_once_with("/api/recall", {"query": "items"})
+        self.assertEqual(json.loads(output.getvalue()), payload)
 
 
 if __name__ == "__main__":

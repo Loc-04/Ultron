@@ -349,6 +349,36 @@ async fn recall_on_an_empty_corpus_is_empty_not_an_error() {
     assert_eq!(body["hits"].as_array().map(Vec::len), Some(0));
 }
 
+/// Populated recall must preserve corpus content and attribution over HTTP.
+#[tokio::test]
+async fn populated_recall_preserves_content_and_attribution() {
+    let fixture = Fixture::new("recall-populated");
+    let (id, _) = {
+        let db = fixture.state.db.lock().await;
+        ultron::unit::insert_or_get(
+            &db,
+            &ultron::unit::UnitMeta {
+                title: "Quasar fixture".into(),
+                url: "https://example.test/quasar".into(),
+                source: "fixture".into(),
+                ..Default::default()
+            },
+            "Quasar observatories measure distant luminous objects.",
+        ).expect("insert isolated fixture")
+    };
+    let (status, body, _) = fixture.post("/api/recall", json!({"query": "quasar"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["count"], 1);
+    let hit = &body["hits"][0];
+    assert_eq!(hit["id"], id);
+    assert_eq!(hit["title"], "Quasar fixture");
+    assert_eq!(hit["url"], "https://example.test/quasar");
+    assert_eq!(hit["source"], "fixture");
+    assert_eq!(hit["body"], "Quasar observatories measure distant luminous objects.");
+    assert!(hit["snippet"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(hit["score"].is_number());
+}
+
 /// P1-2: an offline search is a read: it must not create corpus material and
 /// it must return the documented envelope.
 #[tokio::test]

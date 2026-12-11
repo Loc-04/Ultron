@@ -11,6 +11,7 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "playwright test",
+    "test:contract": "node tests/contract.cjs",
     "test:headed": "playwright test --headed",
     "test:report": "playwright show-report"
   },

@@ -133,7 +133,8 @@ FROM web-deps AS web
 WORKDIR /web
 COPY web/tsconfig.json web/vite.config.ts web/index.html ./
 COPY web/src ./src
-RUN npm run build && test -f dist/index.html
+COPY web/tests ./tests
+RUN npm run test:contract && npm run build && test -f dist/index.html
 
 # The bundle must be self-contained. A CDN link, an `@import` of a remote
 # font or a remote fetch would make the "offline assets" gate fail on a

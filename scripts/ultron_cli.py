@@ -13,7 +13,6 @@ Commands
     search "<query>"       a web search
     recall "<query>"       a search of the collected corpus
     pipeline               run the corpus pipeline
-    run                    run the full pipeline over a query list
     export [path]          export the corpus
 
 Every command accepts `--json`, which prints the raw JSON answer instead

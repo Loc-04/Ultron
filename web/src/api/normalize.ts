@@ -179,12 +179,14 @@ export function normalizeComparison(raw: unknown): EvidenceComparison {
 export function normalizeAnswer(raw: unknown): Answer {
   const source = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
   const nested = pick(source, 'result', 'data');
-  const container =
+  const envelope =
     nested && typeof nested === 'object' ? (nested as Record<string, unknown>) : source;
-
-  // `answer` may be the text itself (the real shape) or an object (a nested
-  // shape). The text is read from whichever field actually carries a string.
-  const answerField = source['answer'] ?? container['answer'];
+  const answerField = envelope['answer'];
+  // Nested answer fields take precedence, but retain envelope metadata such
+  // as engine outcomes when it lives beside the answer rather than inside it.
+  const container = answerField && typeof answerField === 'object'
+    ? { ...envelope, ...(answerField as Record<string, unknown>) }
+    : envelope;
   const text =
     typeof answerField === 'string' ? answerField : asString(pick(container, 'text', 'content', 'summary'));
 
@@ -233,7 +235,8 @@ export function normalizeHit(raw: unknown): CorpusHit {
 export function normalizeQueryResult(raw: unknown, fallbackOffline = false): QueryResult {
   // The real search response carries an *answer string* at `answer`, so a
   // bare string is not an error shape and must not be dropped.
-  const answerRaw = pick(raw, 'answer', 'result');
+  const envelope = pick(raw, 'result', 'data') ?? raw;
+  const answerRaw = pick(envelope, 'answer', 'text', 'content', 'summary');
   const hasAnswer = answerRaw !== undefined && answerRaw !== null;
   const hitsRaw = pick(raw, 'hits', 'results', 'corpus', 'units');
   const hits = asArray(hitsRaw).map(normalizeHit);

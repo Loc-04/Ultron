@@ -190,6 +190,26 @@ Unverified. No SAC settings or user data were changed.
 - P1-1 remains open: generated/shared types and populated CLI/Web acceptance
   have not been established. P2 and device acceptance remain open as above.
 
+## Populated consumer behavior follow-up (2026-12-11)
+
+- Added CLI behavioral tests executing search/recall commands with populated
+  mocked service responses; JSON output preserves evidence, comparisons and
+  corpus metadata. These do not exercise HTTP transport or a live server.
+- Added `npm run test:contract` to test the real compiled Web normalizer with
+  populated flat/nested answers, source comparisons and recall hits. The first
+  run failed on nested answers; the adapter now preserves their content and
+  supporting fields, including answers wrapped in `data`.
+- Docker's Web stage now runs the contract check before bundling. Both the
+  standalone Web check/build and `docker build --target web` passed. This is
+  not a fresh full runtime-image or browser acceptance run.
+- Full offline gate passed all nine steps, exit 0, 54 seconds. Follow-up focused
+  execution passed 18 HTTP tests and 9 Python CLI tests, including populated
+  recall through the real router and isolated SQLite database. No user data
+  was modified. Existing compiler warnings remain.
+- P1-1 remains open: no generated shared wire types or populated end-to-end
+  CLI/browser parity evidence yet. Network, playback and device checks remain
+  Unverified; these consumer tests must not be counted as release acceptance.
+
 ## Local test procedure
 
 Run from the repository root with Docker Desktop running. The Python virtual
