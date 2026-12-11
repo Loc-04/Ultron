@@ -94,8 +94,14 @@ def bridge_command(
     device: int | None = None,
     sample_rate: int | None = None,
     metrics_path: Path | None = None,
+    ui_url: str = "",
 ) -> list[str]:
-    """The command that starts the bridge as a separate process."""
+    """The command that starts the bridge as a separate process.
+
+    The bridge owns the wake → browser step: it is the process that
+    receives the wake event, so it opens the UI itself and the launcher
+    does not need a second watcher.
+    """
     args = [
         sys.executable,
         str(Path(__file__).resolve().parent / "ultron_bridge_main.py"),
@@ -105,8 +111,11 @@ def bridge_command(
         str(port),
         "--token",
         token,
-        "--no-browser",
     ]
+    if ui_url:
+        args += ["--ui-url", ui_url]
+    else:
+        args.append("--no-browser")
     if device is not None:
         args += ["--device", str(device)]
     if sample_rate is not None:
@@ -123,6 +132,7 @@ def start_bridge(
     device: int | None = None,
     sample_rate: int | None = None,
     metrics_path: Path | None = None,
+    ui_url: str = "",
     wait: float = 5.0,
 ) -> int:
     """Start the bridge in the background and return its pid.
@@ -139,7 +149,7 @@ def start_bridge(
             f"the audio bridge is already running (pid {existing.get('pid')})"
         )
 
-    args = bridge_command(host, port, token, device, sample_rate, metrics_path)
+    args = bridge_command(host, port, token, device, sample_rate, metrics_path, ui_url)
     stdout_path = log_dir() / "bridge.log"
     try:
         handle = open(stdout_path, "a", encoding="utf-8")

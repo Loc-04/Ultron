@@ -28,7 +28,6 @@ from typing import Any
 
 from ultron_bridge_control import (
     BridgeControlError,
-    BrowserOpener,
     bridge_status,
     start_bridge,
 )
@@ -37,12 +36,13 @@ from ultron_docker import (
     DockerError,
     SERVICE_NAME,
     ensure_image,
+    process_on_port,
     service_running,
     start_docker_desktop,
     up_server,
     wait_for_service,
 )
-from ultron_lock import FileLock, LockError
+from ultron_lock import FileLock, LockError, owner_matches, read_owner
 from ultron_paths import (
     default_host,
     default_port,
@@ -57,12 +57,19 @@ from ultron_token import ensure_token, redact
 #: The exact line the launcher prints when it is ready.
 WAITING_MARKER = "WAITING_FOR_CLAPS"
 
+#: How long to wait for the service's HTTP readiness probe, in seconds.
+READY_TIMEOUT = 120.0
+
 #: The role recorded in the launcher lock file.
 LAUNCHER_ROLE = "ultron-launcher"
 
 
 class LauncherError(Exception):
     """The launcher could not start everything."""
+
+
+class LauncherReuse(LauncherError):
+    """A live launcher already owns the stack; reuse it."""
 
 
 @dataclass
@@ -89,7 +96,7 @@ class Launcher:
         self.token: str = ""
         self.client: ServiceClient | None = None
         self.bridge_pid: int | None = None
-        self.browser: BrowserOpener | None = None
+        self.reused: bool = False
         self._lock: FileLock | None = None
 
     # -- output ------------------------------------------------------------
@@ -108,18 +115,23 @@ class Launcher:
     def acquire_lock(self) -> None:
         """Take the single-instance lock.
 
-        A second launcher must not start another microphone stream, so it
-        refuses to run and reports who holds the lock.
+        A second launcher must not start another microphone stream. It
+        reports that Ultron is already running and leaves the stack alone.
         """
         ensure_dir(runtime_dir())
         lock = FileLock(launcher_lock_path(), role=LAUNCHER_ROLE)
         try:
             lock.acquire()
         except LockError as exc:
+            owner = read_owner(launcher_lock_path())
+            if owner is not None and owner_matches(owner):
+                # A live launcher owns the stack. Reuse it instead of
+                # fighting over the microphone.
+                raise LauncherReuse(str(exc)) from exc
             raise LauncherError(
-                "another Ultron launcher is already running.\n"
-                f"  {exc}\n"
-                "  Use `rusty-ultron status` to inspect it, or stop it first."
+                "the launcher lock is held by a process that is no longer"
+                f" running: {exc}\n"
+                "  Remove the stale lock or stop the old launcher first."
             ) from exc
         self._lock = lock
 
@@ -157,8 +169,22 @@ class Launcher:
             raise LauncherError(str(exc)) from exc
         self.say("  present")
 
+    def check_port(self) -> str:
+        """Classify the configured port before starting anything.
+
+        Returns `"ultron"` when this Ultron service already answers,
+        `"other"` when an unrelated process owns the port and `"free"`
+        otherwise. A busy port is diagnosed and never "fixed" by killing
+        whatever happens to own it.
+        """
+        if service_running(SERVICE_NAME):
+            return "ultron"
+        if process_on_port(self.options.port, self.options.host):
+            return "other"
+        return "free"
+
     def start_service(self) -> None:
-        """Start the `server` compose service."""
+        """Start the `server` compose service and wait until it answers."""
         self.say(f"• Ultron service on {self.options.host}:{self.options.port} …")
         try:
             up_server(
@@ -173,11 +199,48 @@ class Launcher:
             raise LauncherError(str(exc)) from exc
         if not wait_for_service(SERVICE_NAME):
             raise LauncherError(
-                "the Ultron service did not come up in time."
+                "the Ultron service container did not start in time."
                 " Check the logs with:\n"
                 "    docker compose logs server"
             )
-        self.say("  running")
+        self.wait_until_ready(self.options.port)
+
+    def wait_until_ready(self, port: int) -> None:
+        """Wait until the HTTP readiness probe answers.
+
+        A running container is not a ready service: the listener may not
+        be bound yet. The readiness probe is the gate that decides when
+        the audio bridge may open the microphone.
+        """
+        client = ServiceClient(host=self.options.host, port=port, token=self.token)
+        deadline = time.monotonic() + READY_TIMEOUT
+        last_error = "no answer"
+        while time.monotonic() < deadline:
+            try:
+                body = client.get("/api/ready", timeout=5)
+            except ServiceError as exc:
+                last_error = str(exc)
+            else:
+                if isinstance(body, dict):
+                    voice = body.get("voice") if isinstance(body.get("voice"), dict) else {}
+                    if voice and not voice.get("ready", True):
+                        # The service is up but its voice engines are not.
+                        # This is reported rather than hidden: starting the
+                        # bridge against a degraded service would look like
+                        # a working stack that silently cannot hear.
+                        self.warn(
+                            "  warning: the service is up but its voice engines"
+                            f" are not ready (asr: {voice.get('asr_error')},"
+                            f" tts: {voice.get('tts_error')})"
+                        )
+                    return
+            time.sleep(0.5)
+        raise LauncherError(
+            f"the Ultron service never became ready on http://"
+            f"{self.options.host}:{port}/api/ready ({last_error})."
+            " Check the logs with:\n"
+            "    docker compose logs server"
+        )
 
     def make_client(self) -> ServiceClient:
         """Build the HTTP client for the service."""
@@ -188,10 +251,42 @@ class Launcher:
         )
         return self.client
 
+    def check_bridge_dependencies(self) -> None:
+        """Fail early, with the exact fix, when the bridge cannot run.
+
+        The bridge is a *child* of this interpreter, so the launcher can
+        test the very imports the bridge will need. Discovering this after
+        spawning produces "the bridge did not report itself in 5s", which
+        hides the real cause.
+        """
+        import importlib.util
+
+        missing = [
+            name
+            for name in ("sounddevice", "websockets")
+            if importlib.util.find_spec(name) is None
+        ]
+        if missing:
+            raise LauncherError(
+                "the audio bridge cannot start: "
+                + ", ".join(missing)
+                + " is not importable by "
+                + sys.executable
+                + ".\n  Install the pinned runtime dependencies with:\n"
+                f'    "{sys.executable}" -m pip install -r '
+                + str(Path(__file__).resolve().parent / "requirements.txt")
+            )
+
     def start_bridge(self) -> None:
-        """Start the background audio bridge."""
+        """Start the background audio bridge.
+
+        The bridge owns the wake → browser step, so it is given the UI URL.
+        Starting it only after the readiness probe means the microphone is
+        never opened against a service that cannot answer.
+        """
         self.say("• audio bridge …")
         metrics_path = log_dir() / "bridge-metrics.json"
+        ui_url = default_ui_url(self.options.port) if self.options.open_browser else ""
         try:
             self.bridge_pid = start_bridge(
                 host=self.options.host,
@@ -200,31 +295,52 @@ class Launcher:
                 device=self.options.device,
                 sample_rate=self.options.sample_rate,
                 metrics_path=metrics_path,
+                ui_url=ui_url,
             )
         except BridgeControlError as exc:
             raise LauncherError(str(exc)) from exc
         self.say(f"  running (pid {self.bridge_pid})")
 
-    def make_browser(self) -> BrowserOpener:
-        """Build the browser opener for the wake event."""
-        url = default_ui_url(self.options.port)
-        self.browser = BrowserOpener(url)
-        return self.browser
-
     # -- the whole thing --------------------------------------------------
 
     def start(self) -> None:
         """Start everything, in order."""
-        self.acquire_lock()
+        try:
+            self.acquire_lock()
+        except LauncherReuse:
+            self.reused = True
+            self.prepare_token()
+            self.make_client()
+            self.say("• another Ultron launcher is already running; reusing it")
+            return
         self.prepare_token()
         self.ensure_docker()
         self.ensure_service_image()
+
+        state = self.check_port()
+        if state == "other":
+            raise LauncherError(
+                f"port {self.options.port} on {self.options.host} is already used"
+                " by another process.\n"
+                "  Ultron does not stop unrelated processes."
+                " Choose another port with:\n"
+                f"    rusty-ultron --port {self.options.port + 1}"
+            )
+        if state == "ultron":
+            # This Ultron is already up. Do not start a second capture
+            # stream: say what is running and let the user talk to it.
+            self.reused = True
+            self.prepare_token()
+            self.make_client()
+            self.say("• an Ultron service is already running; reusing it")
+            return
+
         if self.options.start_service:
             self.start_service()
         self.make_client()
         if self.options.start_bridge:
+            self.check_bridge_dependencies()
             self.start_bridge()
-        self.make_browser()
 
     def announce(self) -> None:
         """Print the ready banner."""
@@ -268,6 +384,16 @@ class Launcher:
         except LauncherError as exc:
             self.warn(f"Error: {exc}")
             return 1
+        if self.reused:
+            # Another launcher owns the microphone. This process must not
+            # supervise or restart anything: it reports what exists and
+            # leaves, so a repeated start never creates a second capture.
+            bridge = bridge_status()
+            self.say("")
+            self.say(f"  Ultron is already running: http://{self.options.host}:{self.options.port}")
+            self.say(f"  audio bridge: {'running' if bridge.get('running') else 'not running'}")
+            self.say("")
+            return 0
         self.announce()
         try:
             return self.supervise()

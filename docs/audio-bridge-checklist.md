@@ -62,18 +62,15 @@ Notes recorded during P0:
   removed. Any probe container must now use `--rm` and a temp root deleted in the same run.
 - The image's default `CMD` is `--self-test`, so a bare `docker run ultron-server:local`
   runs the self-test and exits. Services must override the entrypoint.
-- Known defect for P2-9 (not P0): `scripts/ultron_cli.py` advertises nine commands, but four
-  post to routes the service never serves. Measured 2026-12-06 by reading both sides:
-  `pipeline` → `POST /api/pipeline` (service serves `/api/pipeline/run`),
-  `run` → `POST /api/run` (no such route),
-  `export` → `POST /api/export` (service serves `GET /api/pipeline/export`),
-  `say` → `POST /api/speak` (no such route).
-  Only `search`, `recall`, `status`, `doctor` and `stop` line up. This must be reconciled in
-  P2-9 and not waived: either add the routes or fix the CLI, and whichever way it goes the
-  CLI and the service must agree.
-- `web/` holds only `api/normalize.ts` and `api/types.ts` — no `src/main.ts`, no views, no
-  lockfile. This host has no `node`/`npm`. P5 cannot start until a toolchain decision is
-  made (host Node install, or a frontend build stage in the Dockerfile).
+- Known defect for P2-9 (not P0), measured 2026-12-06 and **fixed** in the CLI:
+  `scripts/ultron_cli.py` advertised nine commands, four of which posted to routes the
+  service never served (`pipeline` → `/api/pipeline`, `run` → `/api/run`,
+  `export` → `POST /api/export`, `say` → `/api/speak`). The CLI now calls
+  `POST /api/pipeline/run`, `GET /api/pipeline/export` and no longer advertises `run`
+  or `say`; `scripts/test_cli_contract.py` fails if a route drifts again.
+- `web/` was once only `api/normalize.ts` and `api/types.ts`. It now has a full
+  Vite/React client (`src/main.ts`, views) built in the Docker Web stage; this host
+  still has no node/npm, so the host must never be used for the frontend build.
 
 
 Latest repeat of the full offline gate passed in 142 seconds. Local synthetic benchmark (608 units): ingestion 1.975 ms, lexical recall 7.638 ms; hybrid unavailable without the embedding model. These are single-run baseline measurements, not release p95 or quality acceptance. Python 3.12.10 dependency dry-run resolved all pinned runtime packages. Rust formatting check reports pre-existing formatting drift across the crate; this is not reported as passed.
@@ -189,6 +186,45 @@ Unverified. No SAC settings or user data were changed.
   test exposed the relation-name defect; it was fixed before the full gate.
 - P1-1 remains open: generated/shared types and populated CLI/Web acceptance
   have not been established. P2 and device acceptance remain open as above.
+
+## P2 launcher work (2026-12-11)
+
+Implemented and locally exercised, not yet accepted on hardware:
+
+- Added `rusty-ultron.cmd` at the repository root. With no arguments (or only
+  launcher options) it runs `scripts/ultron_launcher.py`; with a known CLI
+  sub-command it runs `scripts/ultron_cli.py`. It uses `py -3`/`python`, so no
+  unsigned compiled shim is introduced under SAC.
+- Added the missing bridge process entry point `scripts/ultron_bridge_main.py`.
+  `ultron_bridge_control.py` had always named this file, but it did not exist, so
+  `start_bridge` could only fail after spawning a process. The new entry point
+  takes the bridge lock, wires the wake event to the browser opener and writes
+  only counters to the metrics file.
+- The launcher now waits for `GET /api/ready` to answer instead of trusting
+  `docker compose ps`. Observed against the real packaged service: readiness
+  returned `voice.ready: true` with ASR and TTS ready.
+- A port owned by an unrelated process is diagnosed and reported; the launcher
+  never kills it. An existing Ultron service, or a live launcher lock, is reused
+  without starting a second capture stream. A stale lock is an explicit error.
+- Bridge imports (`sounddevice`, `websockets`) are checked with the same
+  interpreter before spawning, naming the exact `pip install -r` command.
+- Fixed `image_name()`: `compose config --images` lists the builder first and the
+  runtime image last, but the old code returned the first line and could report
+  the build image as the runtime one.
+- `scripts/test_launcher.py` covers entry-point routing, bridge command wiring,
+  wake → browser, tab reuse, port conflict, reuse-vs-stale lock, the
+  up → container → ready → bridge ordering, the readiness timeout, dependency
+  detection and the image-name fix. It is step 8 of `scripts/verify.sh`.
+
+Evidence: full offline gate passed all ten steps. A real local `rusty-ultron`
+run reached the bridge step and stopped there with the named missing imports on
+this host (the system Python has neither package; only the throw-away
+`data/audio-probe` venv has `sounddevice`). The server container was started for
+the probe and then stopped; no user database was modified.
+
+Still **Unverified**: daily startup with Docker Desktop initially closed, actual
+microphone capture, double-clap wake, ten voice cycles, and audibility. These
+require the user and hardware and remain P2/P3/P7 gates.
 
 ## Populated consumer behavior follow-up (2026-12-11)
 

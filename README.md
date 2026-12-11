@@ -40,7 +40,7 @@ Rust · Windows + Docker · MIT
 |---|---|---|
 | Rust service (`ultron-server`) | Implemented | HTTP + WebSocket API in `ultron/src/server.rs`; runs in Docker |
 | Windows launcher + audio bridge | Implemented | `scripts/ultron_launcher.py`, `scripts/ultron_audio_bridge.py` |
-| One-command `rusty-ultron` startup | **Not accepted** | The launcher code exists; the daily startup has not been accepted |
+| One-command `rusty-ultron` startup | Implemented; acceptance in progress | `rusty-ultron.cmd` routes to the launcher or CLI; the launcher gates on `/api/ready` and reports port conflicts and missing bridge imports. Daily acceptance on real hardware is still pending |
 | CLI (`rusty-ultron <command>`) | Implemented | Thin HTTP forwarder in `scripts/ultron_cli.py` |
 | Web GUI (`web/`) | Implemented; acceptance in progress | Search, Recall, Dashboard and Status; built in Docker and served by Rust — see [Web GUI](#8-web-gui) |
 | Offline models | Installed, English only | See [Models](#5-models) |
@@ -153,20 +153,32 @@ There are four. None of them is a single self-contained binary.
 
 ### The launcher — `scripts/ultron_launcher.py`
 
-The intended one-command startup. It takes a single-instance lock, makes
-sure Docker Desktop is up, makes sure the runtime image exists, starts the
-`server` compose service, starts the background audio bridge, prints
-`WAITING_FOR_CLAPS` and then **supervises**: it restarts the bridge if it
-dies and opens the browser the first time a wake event arrives.
+The intended one-command startup. Run `rusty-ultron` (the `.cmd` at the
+repository root; it forwards to `scripts/ultron_launcher.py`). It takes a
+single-instance lock, makes sure Docker Desktop is up, makes sure the
+runtime image exists, checks that the configured port is not owned by
+another process, starts the `server` compose service, waits for
+`/api/ready` to answer — not merely for the container to be `running` —
+then starts the background audio bridge, prints `WAITING_FOR_CLAPS` and
+**supervises**: it restarts the bridge if it dies.
+
+The wake → browser step belongs to the bridge: it is the process that
+receives the wake event, so it receives the UI URL and opens it (with a
+short reuse window so repeated wakes do not pile up tabs).
 
 It stays in the foreground so you can see what it is doing and stop it with
-Ctrl+C. A second launcher refuses to run rather than fighting over the
-microphone.
+Ctrl+C. A second launcher reuses the running stack instead of fighting over
+the microphone. A stale lock is an explicit error, never a silent reuse.
 
-> **Status: not accepted.** The checklist records that "the Web GUI and
-> `rusty-ultron` daily startup have not been accepted". The code path
-> exists; the daily startup has not been signed off. Treat this as work in
-> progress, not as a working product entry point.
+Before spawning the bridge the launcher imports `sounddevice` and
+`websockets` with the *same* interpreter, so a missing dependency is named
+immediately, along with the exact `pip install` command.
+
+> **Status: implemented; acceptance in progress.** The startup path is
+> exercised by `scripts/test_launcher.py` (ordering, port conflict, reuse,
+> readiness gate, wake wiring) and a real local run reaches `/api/ready`.
+> The full daily-startup acceptance — Docker initially closed, then ten
+> voice cycles with hardware — remains **Unverified** and is a P7 gate.
 
 ### The service — `ultron-server` in Docker
 

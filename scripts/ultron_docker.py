@@ -221,17 +221,24 @@ def start_docker_desktop(wait: float = DOCKER_READY_TIMEOUT) -> bool:
 # --- Image and service ------------------------------------------------------
 
 
-def image_name() -> str:
-    """The name of the runtime image the `server` service uses."""
+def image_names() -> list[str]:
+    """Every service image the compose file declares, in service order."""
     result = compose("config", "--images", timeout=60)
-    if result.ok:
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            if line:
-                # `config --images` lists one image per service, in service
-                # order; the server is the last one.
-                return line
-    return f"{COMPOSE_PROJECT}-server"
+    if not result.ok:
+        return []
+    return [line.strip() for line in result.stdout.splitlines() if line.strip()]
+
+
+def image_name() -> str:
+    """The name of the runtime image the `server` service uses.
+
+    `config --images` lists one image per service. The last entry is the
+    `server` service, which is declared after `build` in the compose file.
+    Reading the wrong end reports the *builder* image as the runtime one
+    and hides a missing runtime image behind a present build image.
+    """
+    names = image_names()
+    return names[-1] if names else f"{COMPOSE_PROJECT}-server"
 
 
 def image_present(image: str | None = None) -> bool:
@@ -323,13 +330,36 @@ def service_logs(service: str = SERVICE_NAME, tail: int = 100) -> str:
 def wait_for_service(
     service: str = SERVICE_NAME, timeout: float = SERVICE_READY_TIMEOUT
 ) -> bool:
-    """Wait until the service reports itself as running."""
+    """Wait until the compose service reports itself as running.
+
+    A container that is merely `running` may still be starting its HTTP
+    listener, so this is *not* proof of readiness. Callers that need the
+    service to answer must follow this with a readiness probe.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if service_running(service):
             return True
         time.sleep(1.0)
     return False
+
+
+def process_on_port(port: int, host: str = "127.0.0.1") -> bool:
+    """Whether something already accepts connections on `host:port`.
+
+    This is a *diagnostic* probe, not a reservation. It distinguishes
+    "the port is busy before Ultron starts" from "Ultron failed to come
+    up". It never tries to terminate the process that owns the port.
+    """
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1.0)
+        try:
+            probe.connect((host, port))
+        except OSError:
+            return False
+        return True
 
 
 def service_port(service: str = SERVICE_NAME) -> int | None:

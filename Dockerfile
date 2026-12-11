@@ -71,6 +71,7 @@ COPY ultron/src ./src
 COPY ultron/tests ./tests
 COPY ultron/examples ./examples
 COPY scripts ./scripts
+COPY rusty-ultron.cmd ./rusty-ultron.cmd
 COPY README.md ./README.md
 COPY LICENSE ./LICENSE
 

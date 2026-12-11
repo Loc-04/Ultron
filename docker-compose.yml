@@ -30,6 +30,7 @@ services:
       - ./ultron/tests:/build/tests
       - ./ultron/examples:/build/examples
       - ./scripts:/build/scripts
+      - ./rusty-ultron.cmd:/build/rusty-ultron.cmd:ro
       # The service tests assert the published port policy, which is declared
       # in the compose file. It is mounted read-only so those tests check the
       # real declaration rather than a copy.
