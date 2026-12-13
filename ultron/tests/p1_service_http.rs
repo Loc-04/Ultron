@@ -328,6 +328,8 @@ async fn bad_requests_share_one_error_envelope() {
         );
         let request_id = request_id.expect("identifier header");
         assert_eq!(value["error"]["request_id"], json!(request_id));
+        ultron::api_contract::validate_named("ErrorResponse", &value)
+            .expect("real router failure matches canonical contract");
         assert!(
             value["error"]["code"].is_string(),
             "a stable machine-readable code is required, got {value}"
@@ -369,6 +371,8 @@ async fn populated_recall_preserves_content_and_attribution() {
     let (status, body, _) = fixture.post("/api/recall", json!({"query": "quasar"})).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["count"], 1);
+    ultron::api_contract::validate_named("RecallResponse", &body)
+        .expect("real router recall matches canonical contract");
     let hit = &body["hits"][0];
     assert_eq!(hit["id"], id);
     assert_eq!(hit["title"], "Quasar fixture");
@@ -377,6 +381,12 @@ async fn populated_recall_preserves_content_and_attribution() {
     assert_eq!(hit["body"], "Quasar observatories measure distant luminous objects.");
     assert!(hit["snippet"].as_str().is_some_and(|s| !s.is_empty()));
     assert!(hit["score"].is_number());
+    let (status, offline, _) = fixture.post(
+        "/api/search", json!({"query": "quasar", "offline": true}),
+    ).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(offline["offline"], true);
+    assert_eq!(offline["hits"], body["hits"], "offline search and recall share corpus results");
 }
 
 /// P1-2: an offline search is a read: it must not create corpus material and
@@ -389,10 +399,10 @@ async fn an_offline_search_reads_without_writing() {
         .db
         .lock()
         .await
-        .query_row("SELECT COUNT(*) FROM units", [], |row| {
+        .query_row("SELECT COUNT(*) FROM unit", [], |row| {
             row.get::<_, i64>(0)
         })
-        .unwrap_or(0);
+        .expect("count corpus units before offline search");
     let (status, body, _) = fixture
         .post("/api/search", json!({"query": "offline query", "offline": true}))
         .await;
@@ -402,11 +412,15 @@ async fn an_offline_search_reads_without_writing() {
         .db
         .lock()
         .await
-        .query_row("SELECT COUNT(*) FROM units", [], |row| {
+        .query_row("SELECT COUNT(*) FROM unit", [], |row| {
             row.get::<_, i64>(0)
         })
-        .unwrap_or(0);
+        .expect("count corpus units after offline search");
     assert_eq!(before, after, "an offline query must not write");
+    let queries: i64 = fixture.state.db.lock().await
+        .query_row("SELECT COUNT(*) FROM query_log", [], |row| row.get(0))
+        .expect("count query history after offline search");
+    assert_eq!(queries, 0, "an offline query must not append search history");
     assert_eq!(body["offline"], true);
 }
 

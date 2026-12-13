@@ -38,4 +38,8 @@ assert.equal(recalled.answer, null);
 assert.equal(recalled.offline, true);
 assert.equal(recalled.hits[0].originQuery, 'items');
 assert.equal(recalled.hits[0].body, 'Stored text');
+const corpusPayload = { hits: [{ id: 7, title: 'Stored page', body: 'Stored text', origin_query: 'items' }], offline: true };
+for (const wrapper of [{ data: corpusPayload }, { result: corpusPayload }]) {
+  assert.deepEqual(normalizeQueryResult(wrapper), normalizeQueryResult(corpusPayload), 'wrapped recall must preserve hits and offline state');
+}
 console.log('PASS: populated flat/nested answers, evidence comparisons and recall normalization');

@@ -14,6 +14,7 @@
 //! generative model anywhere in the stack.
 
 pub mod analysis;
+pub mod api_contract;
 #[cfg(feature = "desktop")]
 pub mod app;
 pub mod audio;

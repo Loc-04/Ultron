@@ -30,6 +30,8 @@ services:
       - ./ultron/tests:/build/tests
       - ./ultron/examples:/build/examples
       - ./scripts:/build/scripts
+      # Contract drift checks compare the generated Web wire types too.
+      - ./web/src/api:/build/web/src/api:ro
       - ./rusty-ultron.cmd:/build/rusty-ultron.cmd:ro
       # The service tests assert the published port policy, which is declared
       # in the compose file. It is mounted read-only so those tests check the

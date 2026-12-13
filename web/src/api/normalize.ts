@@ -238,15 +238,15 @@ export function normalizeQueryResult(raw: unknown, fallbackOffline = false): Que
   const envelope = pick(raw, 'result', 'data') ?? raw;
   const answerRaw = pick(envelope, 'answer', 'text', 'content', 'summary');
   const hasAnswer = answerRaw !== undefined && answerRaw !== null;
-  const hitsRaw = pick(raw, 'hits', 'results', 'corpus', 'units');
+  const hitsRaw = pick(envelope, 'hits', 'results', 'corpus', 'units');
   const hits = asArray(hitsRaw).map(normalizeHit);
-  const errorRaw = pick(raw, 'error', 'detail');
+  const errorRaw = pick(envelope, 'error', 'detail');
   const error = errorRaw === undefined || errorRaw === null ? null : asString(errorRaw);
   return {
     answer: hasAnswer ? normalizeAnswer(raw) : null,
     hits,
     error,
-    offline: asBoolean(pick(raw, 'offline', 'local_only', 'localOnly'), fallbackOffline),
+    offline: asBoolean(pick(envelope, 'offline', 'local_only', 'localOnly') ?? pick(raw, 'offline'), fallbackOffline),
   };
 }
 

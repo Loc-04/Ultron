@@ -16,9 +16,10 @@ import unittest
 import contextlib
 import io
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from ultron_cli import CliContext, cmd_search, cmd_recall
+from ultron_cli import CliContext, cmd_search, cmd_recall, main
+from ultron_client import ServiceError
 from pathlib import Path
 
 SCRIPT_FILE = Path(__file__).resolve()
@@ -129,6 +130,36 @@ class ResponseContract(unittest.TestCase):
             self.assertIn(field, text, f"the error envelope lost {field}")
 
 
+class ErrorContract(unittest.TestCase):
+    def test_service_error_preserves_code_and_request_id(self) -> None:
+        error = ServiceError("HTTP 400", status=400, body=json.dumps({"error": {
+            "code": "bad_request", "message": "empty query", "request_id": "req-fixture",
+        }}))
+        self.assertEqual(error.code, "bad_request")
+        self.assertEqual(error.request_id, "req-fixture")
+
+    def test_cli_json_retains_failure_correlation(self) -> None:
+        client = Mock()
+        client.post.side_effect = ServiceError("HTTP 400", status=400, body=json.dumps({"error": {
+            "code": "bad_request", "message": "empty query", "request_id": "req-fixture",
+        }}))
+        output = io.StringIO()
+        with patch("ultron_cli.build_client", return_value=client), contextlib.redirect_stdout(output):
+            result = main(["search", "items", "--json", "--port", "14760"])
+        self.assertEqual(result, 4)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["code"], "bad_request")
+        self.assertEqual(payload["request_id"], "req-fixture")
+        self.assertFalse(payload["ok"])
+
+    def test_non_json_failure_remains_diagnostic(self) -> None:
+        for body in ("proxy unavailable", "[]", "null", '{"error":"unavailable"}'):
+            error = ServiceError("HTTP 502", status=502, body=body)
+            self.assertIsNone(error.code)
+            self.assertIsNone(error.request_id)
+            self.assertEqual(error.body, body)
+
+
 class PopulatedConsumerBehavior(unittest.TestCase):
     """Exercise commands, not source-text matches, with populated payloads."""
 
@@ -150,6 +181,21 @@ class PopulatedConsumerBehavior(unittest.TestCase):
         self.assertEqual(result, 0)
         client.post.assert_called_once_with("/api/search", {"query": "items"})
         self.assertEqual(json.loads(output.getvalue()), payload)
+
+    def test_offline_search_uses_local_service_path(self) -> None:
+        client = Mock()
+        client.post.return_value = {"hits": [], "offline": True}
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = cmd_search(CliContext(client=client, as_json=True), ["items", "--offline"])
+        self.assertEqual(result, 0)
+        client.post.assert_called_once_with("/api/search", {"query": "items", "offline": True})
+
+    def test_offline_search_still_requires_a_query(self) -> None:
+        client = Mock()
+        with contextlib.redirect_stderr(io.StringIO()):
+            result = cmd_search(CliContext(client=client, as_json=True), ["--offline"])
+        self.assertEqual(result, 2)
+        client.post.assert_not_called()
 
     def test_recall_json_preserves_populated_hits(self) -> None:
         payload = {"query": "items", "count": 1, "hits": [

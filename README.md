@@ -230,7 +230,7 @@ readable formatting.
 | `status` | The state of the launcher, the service and the bridge |
 | `doctor` | Diagnose the installation, step by step |
 | `stop` | Stop the application container and the bridge |
-| `search "<query>"` | A web search |
+| `search "<query>"` | A web search; add `--offline` to search the local corpus without network access or ingestion |
 | `recall "<query>"` | A search of the collected corpus |
 | `pipeline` | Run the corpus pipeline |
 | `run` | Run the full pipeline over a query list |

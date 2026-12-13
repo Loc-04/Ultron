@@ -29,6 +29,31 @@ Two modes:
                   mocked API (fast, no Docker, deterministic)
   --url URL       drive a service that is already running (`--token` given)
 
+An opt-in third mode rides on `--url`: `--expected FILE` points at a JSON
+fixture describing a *populated* corpus. The script then also compares what
+the real service serialises, what the real Python CLI prints and what the
+real browser renders against the fixture's expected title, body, snippet,
+source URL and origin query. It never mocks a browser request: every value
+is read from the running service, the real CLI process or the real DOM.
+
+The expected fixture is a plain object; every key is optional and an
+absent key is not checked:
+
+    {
+      "recall": {                      # POST /api/recall
+        "query": "…",
+        "hits": [
+          {"title": "…", "url": "…", "source": "…", "snippet": "…",
+           "body_contains": "…", "origin_query": "…"}
+        ]
+      },
+      "offline_search": {              # POST /api/search {"offline": true}
+        "query": "…",
+        "hits": [ … same shape … ],
+        "absent_fields": ["answer", "citations", "evidence", "comparisons"]
+      }
+    }
+
 Only the standard library is used: this host has no Playwright and must not
 get one just to run a test. The browser is driven over the DevTools protocol
 by the small WebSocket client below.
@@ -845,7 +870,14 @@ def report(results: Results, failures: list[str]) -> int:
 # ---------------------------------------------------------------------------
 
 
-def run_against_real_service(base_url: str, token: str, browser_binary: str, headless: bool) -> int:
+def run_against_real_service(
+    base_url: str,
+    token: str,
+    browser_binary: str,
+    headless: bool,
+    expected: dict[str, Any] | None = None,
+    cli_root: Path | None = None,
+) -> int:
     """Drive the *packaged service* rather than a mock.
 
     What can honestly be asserted here, without the internet:
@@ -864,6 +896,7 @@ def run_against_real_service(base_url: str, token: str, browser_binary: str, hea
     """
     results = Results()
     failures: list[str] = []
+    dom_hits: list[dict[str, str]] | None = None
 
     browser = launch_browser(browser_binary, headless=headless)
     try:
@@ -967,35 +1000,70 @@ def run_against_real_service(base_url: str, token: str, browser_binary: str, hea
         )
 
         # -- a real recall, which needs no network --------------------
-        devtools.evaluate(
-            """
-            (() => {
-              [...document.querySelectorAll('.tab')].find(t => t.textContent === 'Recall').click();
-              return true;
-            })()
-            """
-        )
-        devtools.wait_until("!!document.querySelector('.query-input')", timeout=15)
-        devtools.evaluate(
-            """
-            (() => {
-              const input = document.querySelector('.query-input');
-              input.value = 'zzzz-not-in-the-corpus';
-              document.querySelector('.query-form').requestSubmit();
-              return true;
-            })()
-            """
-        )
-        devtools.wait_until(
-            "!!document.querySelector('.hit-list') || !!document.querySelector('.empty-title') || "
-            "!!document.querySelector('.notice-error')",
-            timeout=30,
-        )
-        results.check(
-            "a real recall renders a result or an honest empty state",
-            bool(devtools.evaluate("!!document.querySelector('.hit-list') || !!document.querySelector('.empty-title')")),
-            devtools.evaluate("document.querySelector('.query-view')?.textContent?.slice(0, 200)"),
-        )
+        def recall_query(text: str) -> None:
+            devtools.evaluate(
+                """
+                (() => {
+                  [...document.querySelectorAll('.tab')].find(t => t.textContent === 'Recall').click();
+                  return true;
+                })()
+                """
+            )
+            devtools.wait_until("!!document.querySelector('.query-input')", timeout=15)
+            devtools.evaluate(
+                f"""
+                (() => {{
+                  const input = document.querySelector('.query-input');
+                  input.value = {fstring(text)};
+                  document.querySelector('.query-form').requestSubmit();
+                  return true;
+                }})()
+                """
+            )
+
+        if expected and expected.get("recall"):
+            recall_query(str(expected["recall"].get("query", "")))
+            # The empty state is rendered before the request even starts, so
+            # waiting for `.empty-title` would pass immediately. Wait for the
+            # result of *this* query, then read the hits.
+            devtools.wait_until(
+                "!document.querySelector('.pending') && "
+                "(!!document.querySelector('.hit') || !!document.querySelector('.notice-error') || "
+                "!!document.querySelector('.result-head'))",
+                timeout=30,
+            )
+            dom_hits = devtools.evaluate(
+                """
+                [...document.querySelectorAll('.hit')].map(hit => ({
+                  title: (hit.querySelector('.hit-title')?.textContent || '').trim(),
+                  snippet: (hit.querySelector('.hit-snippet')?.textContent || '').trim(),
+                  meta: (hit.querySelector('.hit-meta')?.textContent || '').trim(),
+                  href: hit.querySelector('.hit-meta a')?.getAttribute('href') || '',
+                }))
+                """
+            ) or []
+            results.check(
+                "the populated recall renders hits in the real browser",
+                len(dom_hits) >= 1,
+                devtools.evaluate("document.querySelector('.query-view')?.textContent?.slice(0, 300)"),
+            )
+            results.check(
+                "the populated recall does not hide a server error",
+                devtools.evaluate("window.__pwned === undefined && !document.querySelector('.notice-error')"),
+                devtools.evaluate("document.querySelector('.notice-error')?.textContent || ''"),
+            )
+        else:
+            recall_query("zzzz-not-in-the-corpus")
+            devtools.wait_until(
+                "!!document.querySelector('.hit-list') || !!document.querySelector('.empty-title') || "
+                "!!document.querySelector('.notice-error')",
+                timeout=30,
+            )
+            results.check(
+                "a real recall renders a result or an honest empty state",
+                bool(devtools.evaluate("!!document.querySelector('.hit-list') || !!document.querySelector('.empty-title')")),
+                devtools.evaluate("document.querySelector('.query-view')?.textContent?.slice(0, 200)"),
+            )
 
         # -- refresh recovery on the real cookie ----------------------
         devtools.call("Page.reload", {"ignoreCache": False})
@@ -1013,7 +1081,241 @@ def run_against_real_service(base_url: str, token: str, browser_binary: str, hea
     finally:
         browser.close()
 
+    if expected:
+        try:
+            check_expected_parity(expected, base_url, token, cli_root, results, dom_hits)
+        except Exception as error:  # noqa: BLE001 - a parity check must report, not crash
+            failures.append(f"the expected-fixture comparison failed: {error}")
+
     return report(results, failures)
+
+
+def fstring(value: str) -> str:
+    """A JS string literal, safe for a template that is itself an f-string.
+
+    The expected fixture is data, not code: quoting it with `json.dumps` and
+    then escaping braces keeps a hostile or simply curly-braced title from
+    breaking the expression it is embedded in.
+    """
+    return json.dumps(value).replace("{", "{{").replace("}", "}}")
+
+
+def first_difference(expected: Any, actual: Any, path: str = "") -> str:
+    """Describe the first place two JSON values differ, or "" when equal."""
+    if isinstance(expected, dict) and isinstance(actual, dict):
+        for key in expected:
+            if key not in actual:
+                return f"{path}.{key}: missing from the actual value"
+            found = first_difference(expected[key], actual[key], f"{path}.{key}")
+            if found:
+                return found
+        return ""
+    if isinstance(expected, list) and isinstance(actual, list):
+        if len(expected) != len(actual):
+            return f"{path}: expected {len(expected)} item(s), got {len(actual)}"
+        for index, (left, right) in enumerate(zip(expected, actual)):
+            found = first_difference(left, right, f"{path}[{index}]")
+            if found:
+                return found
+        return ""
+    if expected != actual:
+        return f"{path}: expected {expected!r}, got {actual!r}"
+    return ""
+
+
+def run_cli(
+    root: Path,
+    port: int,
+    token: str,
+    command: list[str],
+    env: dict[str, str],
+) -> tuple[int, Any, str, str]:
+    """Run the real CLI as a subprocess and decode its JSON output.
+
+    Returns `(exit_code, payload, stdout, stderr)`. The token travels in the
+    environment, never on the command line, exactly as the CLI documents.
+    """
+    process = subprocess.run(  # noqa: S603 - a fixed argument list, no shell
+        [sys.executable, str(root / "ultron_cli.py"), *command, "--json", "--port", str(port)],
+        cwd=str(root),
+        env={**os.environ, **env, "ULTRON_TOKEN": token},
+        capture_output=True,
+        text=True,
+        # The CLI prints UTF-8 JSON. The Windows console code page is not
+        # UTF-8, so decoding with the locale would turn `…` into `â€¦` and
+        # report a fake mismatch.
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    try:
+        payload = json.loads(process.stdout) if process.stdout.strip() else None
+    except ValueError:
+        payload = None
+    return process.returncode, payload, process.stdout, process.stderr
+
+
+def http_json(url: str, token: str, path: str, payload: dict[str, Any]) -> Any:
+    """POST JSON to the real service with a bearer token, and decode it."""
+    request = urllib.request.Request(
+        url.rstrip("/") + path,
+        data=json.dumps(payload).encode(),
+        headers={
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read() or b"null")
+
+
+def check_hits(
+    results: Results,
+    label: str,
+    expected_hits: list[dict[str, Any]],
+    actual_hits: list[Any],
+    fields: tuple[str, ...] = ("title", "url", "source", "snippet", "origin_query"),
+) -> None:
+    """Compare the fixture's expected hits with the hits a consumer returned."""
+    results.check(
+        f"{label}: the expected number of hits is returned",
+        len(actual_hits) == len(expected_hits),
+        f"expected {len(expected_hits)}, got {len(actual_hits)}: "
+        f"{[hit.get('title') if isinstance(hit, dict) else hit for hit in actual_hits]}",
+    )
+    for index, expected in enumerate(expected_hits):
+        if index >= len(actual_hits) or not isinstance(actual_hits[index], dict):
+            results.check(f"{label}: hit {index + 1} exists", False, "the hit is missing")
+            continue
+        actual = actual_hits[index]
+        for field in fields:
+            if field in expected:
+                results.check(
+                    f"{label}: hit {index + 1} {field} matches the fixture",
+                    actual.get(field) == expected[field],
+                    f"expected {expected[field]!r}, got {actual.get(field)!r}",
+                )
+        if "body_contains" in expected and "body_contains" in fields:
+            results.check(
+                f"{label}: hit {index + 1} body contains the fixture marker",
+                expected["body_contains"] in str(actual.get("body", "")),
+                f"the body does not contain {expected['body_contains']!r}: "
+                f"{str(actual.get('body', ''))[:160]!r}",
+            )
+
+
+def check_expected_parity(
+    expected: dict[str, Any],
+    url: str,
+    token: str,
+    cli_root: Path | None,
+    results: Results,
+    dom_hits: list[dict[str, str]] | None = None,
+) -> None:
+    """Compare the real API, the real CLI and the real DOM with the fixture.
+
+    No request is mocked: the API is called over HTTP, the CLI is a real
+    subprocess, and the DOM values were read from the real browser.
+    """
+    recall = expected.get("recall")
+    if recall:
+        query = str(recall.get("query", ""))
+        api_payload = http_json(url, token, "/api/recall", {"query": query})
+        results.check(
+            "the real /api/recall answers the fixture query",
+            isinstance(api_payload, dict) and api_payload.get("query") == query,
+            str(api_payload)[:300] if not isinstance(api_payload, dict) else api_payload.get("query"),
+        )
+        api_hits = api_payload.get("hits", []) if isinstance(api_payload, dict) else []
+        check_hits(results, "/api/recall", recall.get("hits", []), api_hits)
+        results.check(
+            "the real /api/recall count matches its hits",
+            isinstance(api_payload, dict) and api_payload.get("count") == len(api_hits),
+            api_payload.get("count") if isinstance(api_payload, dict) else api_payload,
+        )
+
+        if cli_root is not None:
+            port = int(urlparse(url).port or 80)
+            code, cli_payload, stdout, stderr = run_cli(
+                cli_root,
+                port,
+                token,
+                ["recall", query],
+                {"ULTRON_HOME": str(cli_root)},
+            )
+            results.check(
+                "the real Python CLI recall exits 0",
+                code == 0,
+                f"exit {code}; stderr: {stderr.strip()[:300]}",
+            )
+            results.check(
+                "the real Python CLI recall prints JSON",
+                isinstance(cli_payload, dict),
+                f"stdout: {stdout.strip()[:300]}",
+            )
+            cli_hits = cli_payload.get("hits", []) if isinstance(cli_payload, dict) else []
+            check_hits(results, "CLI recall", recall.get("hits", []), cli_hits)
+            if isinstance(api_payload, dict) and isinstance(cli_payload, dict):
+                difference = first_difference(api_payload, cli_payload)
+                results.check(
+                    "the CLI payload is the service payload, field for field",
+                    difference == "",
+                    difference,
+                )
+
+        if dom_hits is not None:
+            # The DOM never renders a hit's full body: `.hit-snippet` is the
+            # snippet or the first 240 characters of the body. Compare what is
+            # actually rendered, then check the url/source/origin query in the
+            # hit's meta line and its link.
+            check_hits(results, "DOM recall", recall.get("hits", []), dom_hits, fields=("title", "snippet"))
+            for index, expected_hit in enumerate(recall.get("hits", [])):
+                if index >= len(dom_hits):
+                    break
+                dom = dom_hits[index]
+                if "url" in expected_hit:
+                    results.check(
+                        f"DOM recall: hit {index + 1} links to the fixture source url",
+                        dom.get("href") == expected_hit["url"],
+                        f"expected {expected_hit['url']!r}, got {dom.get('href')!r}",
+                    )
+                if "source" in expected_hit:
+                    results.check(
+                        f"DOM recall: hit {index + 1} names the fixture source",
+                        expected_hit["source"] in dom.get("meta", ""),
+                        dom.get("meta", "")[:200],
+                    )
+                if "origin_query" in expected_hit:
+                    results.check(
+                        f"DOM recall: hit {index + 1} shows the collecting query",
+                        expected_hit["origin_query"] in dom.get("meta", ""),
+                        dom.get("meta", "")[:200],
+                    )
+
+    offline = expected.get("offline_search")
+    if offline:
+        query = str(offline.get("query", ""))
+        payload = http_json(url, token, "/api/search", {"query": query, "offline": True})
+        results.check(
+            "the real offline /api/search answers the fixture query",
+            isinstance(payload, dict) and payload.get("query") == query,
+            str(payload)[:300],
+        )
+        results.check(
+            "the real offline /api/search says it is offline",
+            isinstance(payload, dict) and payload.get("offline") is True,
+            payload.get("offline") if isinstance(payload, dict) else payload,
+        )
+        hits = payload.get("hits", []) if isinstance(payload, dict) else []
+        check_hits(results, "offline /api/search", offline.get("hits", []), hits)
+        for field in offline.get("absent_fields", []):
+            results.check(
+                f"the offline /api/search carries no `{field}`",
+                isinstance(payload, dict) and field not in payload,
+                f"the field is present: {str(payload.get(field))[:160]!r}",
+            )
 
 
 def run_against(bundle_or_url: str, url: str, bundle: Path | None, api: ApiState | None, browser_binary: str, headless: bool) -> int:
@@ -1304,6 +1606,16 @@ def main(argv: list[str]) -> int:
     )
     parser.add_argument("--browser", default="", help="path to Edge or Chrome")
     parser.add_argument("--headed", action="store_true", help="show the window (for debugging)")
+    parser.add_argument(
+        "--expected",
+        default="",
+        help="a populated JSON fixture to compare the real API, CLI and DOM against (with --url)",
+    )
+    parser.add_argument(
+        "--cli-root",
+        default="",
+        help="the directory holding ultron_cli.py (default: this script's directory)",
+    )
     args = parser.parse_args(argv)
 
     bundle = Path(args.bundle).resolve()
@@ -1322,7 +1634,25 @@ def main(argv: list[str]) -> int:
         if not token:
             print("--url needs --token or --token-env", file=sys.stderr)
             return 2
-        return run_against_real_service(args.url, token, browser_binary, headless=not args.headed)
+        expected = None
+        if args.expected:
+            try:
+                expected = json.loads(Path(args.expected).read_text(encoding="utf-8"))
+            except (OSError, ValueError) as error:
+                print(f"cannot read the expected fixture {args.expected}: {error}", file=sys.stderr)
+                return 2
+            if not isinstance(expected, dict):
+                print("the expected fixture must be a JSON object", file=sys.stderr)
+                return 2
+        cli_root = Path(args.cli_root).resolve() if args.cli_root else Path(__file__).resolve().parent
+        return run_against_real_service(
+            args.url,
+            token,
+            browser_binary,
+            headless=not args.headed,
+            expected=expected,
+            cli_root=cli_root if (cli_root / "ultron_cli.py").is_file() else None,
+        )
 
     if not (bundle / "index.html").is_file():
         print(f"no index.html in {bundle}; build the client first", file=sys.stderr)

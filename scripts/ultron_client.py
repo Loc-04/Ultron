@@ -36,6 +36,17 @@ class ServiceError(Exception):
         super().__init__(message)
         self.status = status
         self.body = body
+        self.code: str | None = None
+        self.request_id: str | None = None
+        try:
+            envelope = json.loads(body).get("error", {})
+            if isinstance(envelope, dict):
+                if isinstance(envelope.get("code"), str):
+                    self.code = envelope["code"]
+                if isinstance(envelope.get("request_id"), str):
+                    self.request_id = envelope["request_id"]
+        except (ValueError, AttributeError):
+            pass
 
 
 @dataclass

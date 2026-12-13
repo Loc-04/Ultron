@@ -787,7 +787,7 @@ pub fn is_public_path(path: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 /// The body of `/api/search`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchRequest {
     /// The query.
     pub query: String,
@@ -804,7 +804,7 @@ pub struct SearchRequest {
 }
 
 /// The body of `/api/recall`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallRequest {
     /// The query.
     pub query: String,
@@ -814,21 +814,21 @@ pub struct RecallRequest {
 }
 
 /// The body of `/api/cancel`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CancelRequest {
     /// The id of the job to cancel.
     pub request_id: String,
 }
 
 /// The body of `/api/session`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRequest {
     /// The token to exchange.
     pub token: String,
 }
 
 /// The body of `/api/pipeline/run`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PipelineRequest {
     /// The optional query the pipeline should work on.
     #[serde(default)]
@@ -836,7 +836,10 @@ pub struct PipelineRequest {
 }
 
 /// A search hit, in the shape the browser expects.
-#[derive(Debug, Clone, Serialize)]
+///
+/// `Deserialize` is derived so the contract test can round-trip the real
+/// serialization instead of checking a hand-copied shape table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchHit {
     /// The title.
     pub title: String,
@@ -915,10 +918,13 @@ pub struct Progress {
 }
 
 /// The stages a search passes through.
-pub const STAGES: [&str; 4] = ["dispatch", "fetch", "evidence", "store"];
+///
+/// The canonical definition lives in [`crate::api_contract::STAGES`]; this
+/// alias keeps the public `server::STAGES` path stable.
+pub const STAGES: [&str; 4] = crate::api_contract::STAGES;
 
 /// A corpus hit, in the shape the browser expects.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallHit {
     /// The unit id.
     pub id: i64,

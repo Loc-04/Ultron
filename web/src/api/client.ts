@@ -12,6 +12,7 @@
  */
 
 import type { Dashboard, QueryResult, Status } from './types';
+import type { SearchRequest, RecallRequest, ErrorEnvelope } from './wire.generated';
 import { normalizeConfig, normalizeDashboard, normalizeQueryResult, normalizeStatus } from './normalize';
 
 export class ApiError extends Error {
@@ -28,7 +29,7 @@ export class ApiError extends Error {
 
 /** The service answered with the shared error envelope. */
 function readError(status: number, body: unknown, requestId: string | null): ApiError {
-  const envelope = (body as { error?: Record<string, unknown> } | null)?.error;
+  const envelope = (body as { error?: Partial<ErrorEnvelope> } | null)?.error;
   const message = typeof envelope?.message === 'string' ? envelope.message : `HTTP ${status}`;
   const code = typeof envelope?.code === 'string' ? envelope.code : 'request_failed';
   const id = typeof envelope?.request_id === 'string' ? envelope.request_id : requestId;
@@ -87,17 +88,19 @@ export async function status(): Promise<Status> {
 }
 
 export async function search(query: string, offline = false, requestId?: string): Promise<QueryResult> {
+  const payload: SearchRequest = { query, offline, ...(requestId ? { request_id: requestId } : {}) };
   const body = await request('/api/search', {
     method: 'POST',
-    body: JSON.stringify({ query, offline, ...(requestId ? { request_id: requestId } : {}) }),
+    body: JSON.stringify(payload),
   });
   return normalizeQueryResult(body, offline);
 }
 
 export async function recall(query: string, limit = 20): Promise<QueryResult> {
+  const payload: RecallRequest = { query, limit };
   const body = await request('/api/recall', {
     method: 'POST',
-    body: JSON.stringify({ query, limit }),
+    body: JSON.stringify(payload),
   });
   return normalizeQueryResult(body, true);
 }

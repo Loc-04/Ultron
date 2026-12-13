@@ -246,6 +246,60 @@ require the user and hardware and remain P2/P3/P7 gates.
   CLI/browser parity evidence yet. Network, playback and device checks remain
   Unverified; these consumer tests must not be counted as release acceptance.
 
+## P1 consumer integration follow-up (2026-12-13)
+
+Work in progress; this section does not yet close P1-1.
+
+- Baseline `docker compose run --rm build bash -c 'bash scripts/verify.sh'`
+  passed all ten steps, exit 0, 92 seconds, using temporary mutable data.
+- Corrected a false-positive storage assertion: the offline-search test queried
+  nonexistent `units` and converted SQL errors to zero. It now queries `unit`,
+  fails on SQL errors, and checks that offline search does not append query
+  history. Populated offline search and recall must return identical hits.
+- The strengthened HTTP suite passed 18/18 tests, then ten consecutive runs of
+  18/18 with no failures.
+- Added CLI `search --offline` so the actual search route can be exercised
+  without external network access. CLI JSON errors now retain the service's
+  stable error code and request id; fourteen CLI tests and eighteen launcher
+  tests passed locally.
+- Fixed wrapped recall normalization: `data`/`result` envelopes now preserve hits
+  and offline state, as already required for wrapped search answers.
+  `docker build --target web -t ultron-web:p1-contract .` passed its populated
+  normalization checks and TypeScript/Vite build.
+
+- The populated acceptance implementation reports 49/49 assertions passing
+  against a dedicated runtime image, real HTTP, Python CLI and headless Edge.
+  This result has not yet been independently rerun by the integrating session
+  and does not cover the final combined changes. Offline search returns recall
+  hits; online answer/citation/evidence/comparison rendering was not exercised.
+- Integration review corrected two harness defects: Docker command output now
+  redacts the ephemeral token, and each run uses a unique container name without
+  removing an existing fixed-name container before startup. A mocked invocation
+  confirmed command-output redaction; final packaged acceptance remains pending.
+
+- Canonical wire artifacts are now present and imported by the Web/Python
+  request consumers. The contract implementation reports scoped Docker passes:
+  12 serialization/drift tests, 183 library tests, 18 HTTP tests, 10 L2 tests,
+  14 CLI tests, and generator `--check`. These are reported component results,
+  not a final combined acceptance gate. Independent local integration reruns
+  passed 14 CLI tests and 18 launcher tests, with no scoped whitespace errors.
+- Generator review tightened read-only handling: `--write` may accept an
+  unchanged read-only artifact, but returns failure if that artifact is stale.
+  This follow-up Rust change still requires Docker verification.
+
+Final integration evidence (2026-12-13): Docker engine recovered and answered
+`docker version`. The full combined `scripts/verify.sh` gate passed 11/11 steps
+in 111 seconds, including serialization/drift, launcher, self-test and benchmarks.
+The final runtime image built successfully in 170 seconds, including Web contract
+tests and TypeScript/Vite production build. Independently seeded temporary data
+through production ingestion and reran `check_consumer_parity.py` against this
+image: 49 passed, 0 failed, 0 errors in 6 seconds with real HTTP, CLI and Edge.
+The isolated container was removed. Voice models were absent in this fixture;
+real voice acceptance and online answer rendering remain Unverified. The
+Docker engine stopped responding during integration; the user elected to restart
+Docker Desktop themselves. Real audio, public-engine network contention and the
+later phase gates remain Unverified.
+
 ## Local test procedure
 
 Run from the repository root with Docker Desktop running. The Python virtual

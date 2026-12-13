@@ -1,12 +1,12 @@
 /**
- * Wire types for the Ultron server API.
+ * Normalized view models used by the Ultron interface.
  *
- * The backend is being developed in parallel, so every shape here is
- * deliberately *loose*: the strict view of the world lives in
- * `normalize.ts`, which converts whatever the server actually sends into
- * these structures. Nothing in the UI is allowed to assume a field is
- * present.
+ * These camelCase models describe rendering state, not the server wire
+ * contract. `normalize.ts` adapts service payloads to these models and
+ * preserves compatibility with older packaged responses.
  */
+
+import type { EvidenceRelation as WireEvidenceRelation } from './wire.generated';
 
 /** A single citation attached to an answer (a `search::SearchResult`). */
 export interface Citation {
@@ -48,13 +48,7 @@ export interface Evidence {
  * A relation is an *observation*, not a verdict: Ultron reports that two
  * sources state different numbers, it never decides which one is right.
  */
-export type EvidenceRelation =
-  | 'agree'
-  | 'numeric_difference'
-  | 'negation_difference'
-  | 'time_context_difference'
-  | 'not_comparable'
-  | 'unknown';
+export type EvidenceRelation = WireEvidenceRelation | 'unknown';
 
 /** A disagreement between two pieces of evidence (`search::EvidenceComparison`). */
 export interface EvidenceComparison {

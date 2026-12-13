@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from ultron_client import ServiceClient, ServiceError, build_client
+from ultron_wire_generated import SearchRequest, RecallRequest
 from ultron_paths import default_host, default_port, default_ui_url
 
 #: The exit code used when the service cannot be reached.
@@ -210,11 +211,15 @@ def cmd_stop(ctx: CliContext, args: list[str]) -> int:
 
 def cmd_search(ctx: CliContext, args: list[str]) -> int:
     """Forward a web search to the service."""
-    query = " ".join(args).strip()
+    offline = "--offline" in args
+    query = " ".join(arg for arg in args if arg != "--offline").strip()
     if not query:
         print("search needs a query", file=sys.stderr)
         return EXIT_USAGE
-    payload = ctx.client.post("/api/search", {"query": query})
+    request: SearchRequest = {"query": query}
+    if offline:
+        request["offline"] = True
+    payload = ctx.client.post("/api/search", request)
     ctx.emit(payload)
     return 0
 
@@ -225,7 +230,8 @@ def cmd_recall(ctx: CliContext, args: list[str]) -> int:
     if not query:
         print("recall needs a query", file=sys.stderr)
         return EXIT_USAGE
-    payload = ctx.client.post("/api/recall", {"query": query})
+    request: RecallRequest = {"query": query}
+    payload = ctx.client.post("/api/recall", request)
     ctx.emit(payload)
     return 0
 
@@ -306,6 +312,7 @@ COMMANDS:
 
 OPTIONS:
     --json                 print the raw JSON answer
+    --offline              search the local corpus only (search command)
     --port <n>             the service port (default 4760, or $ULTRON_PORT)
     --host <name>          the service host (default 127.0.0.1)
     --help                 show this help
@@ -392,7 +399,8 @@ def main(argv: list[str] | None = None) -> int:
         if as_json:
             print(
                 json.dumps(
-                    {"ok": False, "error": str(exc), "status": exc.status},
+                    {"ok": False, "error": str(exc), "status": exc.status,
+                     "code": exc.code, "request_id": exc.request_id},
                     ensure_ascii=False,
                 )
             )
