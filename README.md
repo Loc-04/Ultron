@@ -40,9 +40,9 @@ Rust · Windows + Docker · MIT
 |---|---|---|
 | Rust service (`ultron-server`) | Implemented | HTTP + WebSocket API in `ultron/src/server.rs`; runs in Docker |
 | Windows launcher + audio bridge | Implemented | `scripts/ultron_launcher.py`, `scripts/ultron_audio_bridge.py` |
-| One-command `rusty-ultron` startup | Implemented; acceptance in progress | `rusty-ultron.cmd` routes to the launcher or CLI; the launcher gates on `/api/ready` and reports port conflicts and missing bridge imports. Daily acceptance on real hardware is still pending |
-| CLI (`rusty-ultron <command>`) | Implemented | Thin HTTP forwarder in `scripts/ultron_cli.py` |
-| Web GUI (`web/`) | Implemented; acceptance in progress | Search, Recall, Dashboard and Status; built in Docker and served by Rust — see [Web GUI](#8-web-gui) |
+| One-command `rusty-ultron` startup | Implemented; device acceptance open | `rusty-ultron.cmd` routes to the launcher or CLI; the launcher gates on `/api/ready`, reports port conflicts and missing bridge imports, and recovers abandoned launcher locks. Daily acceptance on real hardware is still pending |
+| CLI (`rusty-ultron <command>`) | Implemented | Thin HTTP forwarder in `scripts/ultron_cli.py`; live CLI/Web parity passed 50/50 over a seeded corpus |
+| Web GUI (`web/`) | Implemented; device acceptance open | Search, Recall, Dashboard and Status; built in Docker and served by Rust. Wake opens a one-use sign-in link instead of asking for a token — see [Web GUI](#8-web-gui) |
 | Offline models | Installed, English only | See [Models](#5-models) |
 | Verification gate | `scripts/verify.sh` | The command that answers "is this build good?" |
 | Real clap, real speech, real audio out | **Unverified** | Requires the user with hardware |
@@ -162,13 +162,17 @@ another process, starts the `server` compose service, waits for
 then starts the background audio bridge, prints `WAITING_FOR_CLAPS` and
 **supervises**: it restarts the bridge if it dies.
 
-The wake → browser step belongs to the bridge: it is the process that
-receives the wake event, so it receives the UI URL and opens it (with a
-short reuse window so repeated wakes do not pile up tabs).
+The wake → browser step belongs to the bridge: it asks the service for a
+fresh, single-use sign-in code, then opens the UI URL with that code in the
+fragment. A later wake mints a new code; if an already-open tab receives it,
+that page reloads and redeems it. Repeated wakes inside the reuse window do
+not pile up tabs.
 
 It stays in the foreground so you can see what it is doing and stop it with
 Ctrl+C. A second launcher reuses the running stack instead of fighting over
-the microphone. A stale lock is an explicit error, never a silent reuse.
+the microphone. If an earlier launcher was killed and left only its lock
+metadata behind, a relaunch verifies that owner is dead and replaces the
+record automatically; an unidentifiable or live owner still blocks reuse.
 
 Before spawning the bridge the launcher imports `sounddevice` and
 `websockets` with the *same* interpreter, so a missing dependency is named
@@ -198,16 +202,22 @@ endpoints, and it is the only component that performs a decision.
 | `/api/pipeline/run` | POST | bearer | Run the maintenance pipeline |
 | `/api/dashboard` | GET | bearer | The activity dashboard |
 | `/api/pipeline/export` | GET | bearer | Export the corpus |
-| `/api/session` | POST | token in JSON body | Bootstrap a session cookie; validates token and origin |
+| `/api/session` | POST | token in JSON body | Legacy/manual bootstrap of a session cookie; validates token and origin |
+| `/api/session/handoff` | POST | bearer | Mint a short-lived, single-use browser sign-in code |
+| `/api/session/redeem` | POST | origin guard | Redeem that code once for the HttpOnly session cookie |
 | `/api/events` | GET (WS) | bearer | The event stream |
 | `/api/audio` | GET (WS) | bearer | The Python audio bridge |
 
 The service refuses to start without `ULTRON_TOKEN` (at least 32
 characters). The token is never logged. Every route except the two probes
 requires it — an unauthenticated service that exposes a search engine and a
-microphone is not a service, it is a leak. The browser flow exchanges the
-token for a cookie at `/api/session`, so the token does not end up in an
-access log.
+microphone is not a service, it is a leak. The normal browser flow never
+asks the user to paste it: the bridge mints a cryptographically random,
+60-second, single-use code and opens the UI with that code in the URL
+fragment. The page strips the fragment before redeeming the code for an
+HttpOnly, `SameSite=Strict` cookie, so neither the long-lived token nor the
+one-time code is written to an access log. `/api/session` remains for a
+manual bootstrap.
 
 Start it with:
 
@@ -252,13 +262,17 @@ python scripts/ultron_cli.py search "what is rust" --json
 A TypeScript/Vite single-page client with Search, Recall, Dashboard and
 Status views. The runtime image builds the bundle inside Docker and serves
 it through the Rust service using `ULTRON_WEB_DIR`; no host Node install is
-required. Paste the service token into the gate to establish an HttpOnly
-session cookie.
+required. When the bridge opens the browser after a wake it supplies a
+fresh one-use sign-in link; no token needs to be pasted. If the link expires
+or was already used, clap again (or run `rusty-ultron`) for a fresh one.
 
-> **Status: implemented; full P5 acceptance remains open.** Packaged-service
-> browser checks cover sign-in, tabs, status, dashboard, empty recall and
-> refresh recovery. They do not establish live answer quality, populated
-> CLI/Web parity, cancellation or audio playback acceptance.
+> **Status: implemented; device acceptance remains open.** A full combined
+> gate passed 11/11 steps; a packaged runtime passed 50/50 real HTTP, Python
+> CLI and headless Edge assertions against a populated corpus, including
+> one-use sign-in, URL-fragment stripping, refresh recovery and populated
+> offline search/recall parity. Live answer quality, network-contention
+> cancellation, audio playback and actual clap/speech/audibility remain
+> Unverified.
 
 ---
 
