@@ -17,8 +17,9 @@ use ultron::search::{
     Answer, Evidence, EvidenceComparison, EvidenceRelation, PageContent, SearchResult,
 };
 use ultron::server::{
-    CancelRequest, PipelineRequest, Progress, RecallHit, RecallRequest, STAGES as SERVER_STAGES,
-    SearchHit, SearchRequest, SearchResponse, SessionRequest,
+    CancelRequest, HandoffRedeemRequest, HandoffResponse, PipelineRequest, Progress, RecallHit,
+    RecallRequest, STAGES as SERVER_STAGES, SearchHit, SearchRequest, SearchResponse,
+    SessionRequest,
 };
 
 fn valid(name: &str, value: &Value) {
@@ -165,6 +166,10 @@ fn requests_round_trip_through_serde_and_the_contract() {
     valid("CancelRequest", &serde_json::to_value(&cancel).unwrap());
     let session = SessionRequest { token: "t".into() };
     valid("SessionRequest", &serde_json::to_value(&session).unwrap());
+    let redeem = HandoffRedeemRequest { code: "abc".into() };
+    valid("HandoffRedeemRequest", &serde_json::to_value(&redeem).unwrap());
+    let handoff = HandoffResponse { code: "abc".into(), expires_in: 60 };
+    valid("HandoffResponse", &serde_json::to_value(&handoff).unwrap());
     let pipeline = PipelineRequest { query: Some("q".into()) };
     valid("PipelineRequest", &serde_json::to_value(&pipeline).unwrap());
     valid("PipelineRequest", &serde_json::to_value(PipelineRequest::default()).unwrap());

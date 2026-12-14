@@ -12,13 +12,30 @@
  *    the client probes `/api/status` once: a 401 means "ask for the token
  *    again", anything else means "carry on".
  *
- * The token is *not* remembered across a refresh. Re-pasting a 32-character
- * token is a small cost; keeping a copy of it in a web-readable place to
- * avoid that cost would defeat the cookie entirely.
+ * Normal launches redeem a short-lived, single-use code from the URL fragment.
+ * The fragment is removed before redemption; only the HttpOnly cookie survives
+ * a refresh. Manual local-token exchange remains a fallback.
  */
 
-import { ApiError, createSession, status } from './api/client';
+import { ApiError, createSession, redeemHandoff, status } from './api/client';
 import type { Status } from './api/types';
+
+/** Remove the one-use code from browser history before any request is made. */
+export async function bootstrapSession(): Promise<SessionState> {
+  const params = new URLSearchParams(window.location.hash.slice(1));
+  const code = params.get('handoff');
+  if (code !== null) {
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    try {
+      await redeemHandoff(code);
+    } catch {
+      const existing = await probeSession();
+      if (existing.kind === 'ready') return existing;
+      return { kind: 'needs-token', reason: 'This launch link expired or was already used. Wake Ultron again to open a fresh session.' };
+    }
+  }
+  return probeSession();
+}
 
 const TOKEN_PATTERN = /^[A-Za-z0-9._~+/=-]{16,512}$/;
 

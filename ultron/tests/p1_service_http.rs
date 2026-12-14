@@ -135,6 +135,45 @@ impl Fixture {
     async fn post(&self, path: &str, body: Value) -> (StatusCode, Value, Option<String>) {
         self.raw_post(path, &body.to_string(), Some(TOKEN)).await
     }
+
+    /// Like `raw_post`, but returns the `Set-Cookie` header alongside the body.
+    async fn post_with_cookie(
+        &self,
+        path: &str,
+        body: Value,
+        host: Option<&str>,
+        origin: Option<&str>,
+    ) -> (StatusCode, Value, Option<String>) {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(host) = host {
+            request = request.header(header::HOST, host);
+        }
+        if let Some(origin) = origin {
+            request = request.header(header::ORIGIN, origin);
+        }
+        let response = router(self.state.clone())
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .expect("router response");
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        let value = if bytes.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+        };
+        (status, value, cookie)
+    }
 }
 
 impl Drop for Fixture {
@@ -586,6 +625,151 @@ async fn stopping_closes_the_listener_and_preserves_data() {
         .query_row("SELECT value FROM p1_sentinel", [], |row| row.get(0))
         .expect("sentinel survives");
     assert_eq!(value, "preserved");
+}
+
+/// Browser-login handoff: minting needs auth, a code redeems once, an
+/// expired code is rejected, and a cross-origin redemption neither succeeds
+/// nor consumes the code.
+#[tokio::test]
+async fn the_handoff_flow_is_single_use_and_origin_guarded() {
+    let fixture = Fixture::new("handoff");
+    let host = "127.0.0.1:4760";
+
+    // Minting is bearer-protected.
+    let (status, body, _) = fixture.post("/api/session/handoff", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "mint with a bearer token: {body}");
+    ultron::api_contract::validate_named("HandoffResponse", &body)
+        .expect("the mint response matches the canonical contract");
+    assert_eq!(body["expires_in"], 60);
+    let code = body["code"].as_str().expect("a code string").to_owned();
+    assert_eq!(code.len(), 64, "32 random bytes rendered as hex");
+    assert!(code.chars().all(|c| c.is_ascii_hexdigit()));
+
+    // Without a bearer token there is no code.
+    let (status, body, _) = fixture
+        .raw_post("/api/session/handoff", "{}", None)
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+
+    // A good redeem sets the same session cookie as `/api/session`.
+    let (status, body, cookie) = fixture
+        .post_with_cookie(
+            "/api/session/redeem",
+            json!({"code": code}),
+            Some(host),
+            Some(&format!("http://{host}")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "redeem: {body}");
+    assert_eq!(body["ok"], true);
+    let cookie = cookie.expect("redeem must set a cookie");
+    assert!(cookie.contains(&format!("ultron_session={TOKEN}")));
+    assert!(cookie.contains("HttpOnly"));
+    assert!(cookie.contains("SameSite=Strict"));
+
+    // The cookie works for a later request.
+    let (status, _, _) = fixture
+        .get("/api/status", None, Some(&format!("ultron_session={TOKEN}")))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The code is single-use: the second redeem fails.
+    let (status, body, _) = fixture
+        .post_with_cookie(
+            "/api/session/redeem",
+            json!({"code": code}),
+            Some(host),
+            Some(&format!("http://{host}")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+}
+
+/// A cross-origin redeem is refused *and does not consume the code*.
+#[tokio::test]
+async fn a_rejected_origin_does_not_consume_the_handoff_code() {
+    let fixture = Fixture::new("handoff-origin");
+    let host = "127.0.0.1:4760";
+    let (_, body, _) = fixture.post("/api/session/handoff", json!({})).await;
+    let code = body["code"].as_str().unwrap().to_owned();
+
+    let (status, body, cookie) = fixture
+        .post_with_cookie(
+            "/api/session/redeem",
+            json!({"code": code}),
+            Some(host),
+            Some("http://evil.test"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"]["code"], "forbidden");
+    assert!(cookie.is_none(), "a rejected origin must not set a cookie");
+
+    // The code is still good from the right origin.
+    let (status, body, cookie) = fixture
+        .post_with_cookie(
+            "/api/session/redeem",
+            json!({"code": code}),
+            Some(host),
+            Some(&format!("http://{host}")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "the code was not consumed: {body}");
+    assert!(cookie.is_some());
+}
+
+/// An expired or unknown code is rejected.
+#[tokio::test]
+async fn an_expired_or_unknown_handoff_code_is_rejected() {
+    let fixture = Fixture::new("handoff-expired");
+    let host = "127.0.0.1:4760";
+
+    // Unknown codes are rejected outright.
+    let (status, body, _) = fixture
+        .post_with_cookie(
+            "/api/session/redeem",
+            json!({"code": "0".repeat(64)}),
+            Some(host),
+            Some(&format!("http://{host}")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+
+    // A minted code whose mint time is pushed past the TTL is expired: the
+    // store treats it as unusable and removes it.
+    let (_, body, _) = fixture.post("/api/session/handoff", json!({})).await;
+    let code = body["code"].as_str().unwrap().to_owned();
+    {
+        let mut handoffs = fixture.state.handoffs.lock().await;
+        let minted = handoffs.get_mut(&code).expect("the code is pending");
+        *minted = std::time::Instant::now()
+            - Duration::from_secs(ultron::server::HANDOFF_TTL_SECS + 1);
+    }
+    let (status, body, cookie) = fixture
+        .post_with_cookie(
+            "/api/session/redeem",
+            json!({"code": code}),
+            Some(host),
+            Some(&format!("http://{host}")),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["error"]["code"], "unauthorized");
+    assert!(cookie.is_none());
+}
+
+/// The handoff store is bounded: never more than the documented maximum.
+#[tokio::test]
+async fn the_handoff_store_is_bounded() {
+    let fixture = Fixture::new("handoff-bounded");
+    for _ in 0..(ultron::server::MAX_PENDING_HANDOFFS + 10) {
+        fixture.post("/api/session/handoff", json!({})).await;
+    }
+    let pending = fixture.state.handoffs.lock().await.len();
+    assert_eq!(pending, ultron::server::MAX_PENDING_HANDOFFS);
 }
 
 /// P1-10: the published port is loopback-only in the compose configuration.

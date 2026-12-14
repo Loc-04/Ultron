@@ -326,6 +326,19 @@ pub fn contract() -> Vec<Schema> {
             vec![field("token", "String", string())],
         ),
         object(
+            "HandoffRedeemRequest",
+            "server::HandoffRedeemRequest",
+            vec![field("code", "String", string())],
+        ),
+        object(
+            "HandoffResponse",
+            "server::HandoffResponse",
+            vec![
+                field("code", "String", string()),
+                field("expires_in", "u64", integer()),
+            ],
+        ),
+        object(
             "PipelineRequest",
             "server::PipelineRequest",
             vec![optional(

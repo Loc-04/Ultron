@@ -33,6 +33,17 @@ class SessionRequest(TypedDict):
 
     token: str
 
+class HandoffRedeemRequest(TypedDict):
+    """`server::HandoffRedeemRequest`"""
+
+    code: str
+
+class HandoffResponse(TypedDict):
+    """`server::HandoffResponse`"""
+
+    code: str
+    expires_in: int
+
 class PipelineRequest(TypedDict):
     """`server::PipelineRequest`"""
 

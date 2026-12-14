@@ -292,8 +292,9 @@ class BrowserOpener:
     window is reused instead.
     """
 
-    def __init__(self, url: str, reuse_seconds: float = BROWSER_REUSE_SECONDS) -> None:
+    def __init__(self, url: str, reuse_seconds: float = BROWSER_REUSE_SECONDS, url_factory=None) -> None:
         self.url = url
+        self._url_factory = url_factory
         self.reuse_seconds = reuse_seconds
         self._last_open = 0.0
         self._opened = False
@@ -313,7 +314,10 @@ class BrowserOpener:
         """Open the UI. Returns whether a tab was actually opened."""
         if not force and not self.should_open():
             return False
-        opened = _open_url(self.url)
+        url = self._url_factory() if self._url_factory else self.url
+        opened = _open_url(url)
+        if not opened:
+            return False
         self._last_open = time.monotonic()
         self._opened = True
         return opened

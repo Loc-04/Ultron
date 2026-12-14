@@ -29,6 +29,17 @@ export interface SessionRequest {
   token: string;
 }
 
+/** `server::HandoffRedeemRequest` */
+export interface HandoffRedeemRequest {
+  code: string;
+}
+
+/** `server::HandoffResponse` */
+export interface HandoffResponse {
+  code: string;
+  expires_in: number;
+}
+
 /** `server::PipelineRequest` */
 export interface PipelineRequest {
   query?: string | null;

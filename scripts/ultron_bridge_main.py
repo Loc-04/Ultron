@@ -99,10 +99,44 @@ def main(argv: list[str] | None = None) -> int:
         print(f"another audio bridge is already running: {exc}", file=sys.stderr)
         return 3
 
-    opener = BrowserOpener(config.ui_url) if config.open_browser and config.ui_url else None
+    from ultron_client import ServiceClient
+    from urllib.parse import urlsplit, urlunsplit, urlencode
+
+    client = ServiceClient(host=config.host, port=config.port, token=config.token)
+
+    def authenticated_ui_url() -> str:
+        # Mint immediately before opening: codes expire and can only be used once.
+        target = urlsplit(config.ui_url)
+        service = urlsplit(client.base_url)
+        if (target.scheme, target.netloc) != (service.scheme, service.netloc):
+            raise ValueError("the UI must use the same origin as the Ultron service")
+        body = client.post("/api/session/handoff", {})
+        if not isinstance(body, dict) or not isinstance(body.get("code"), str) or not body["code"]:
+            raise ValueError("the service did not issue a browser sign-in code")
+        return urlunsplit((target.scheme, target.netloc, target.path, target.query,
+                           urlencode({"handoff": body["code"]})))
+
+    opener = BrowserOpener(config.ui_url, url_factory=authenticated_ui_url) if config.open_browser and config.ui_url else None
+    async def open_browser() -> None:
+        try:
+            if opener and not await asyncio.to_thread(opener.open):
+                print("could not open the Ultron browser window", file=sys.stderr)
+        except Exception:
+            # Errors may contain request payloads; never print a sign-in code.
+            print("could not prepare the browser session; wake Ultron to retry", file=sys.stderr)
+
+    browser_tasks: set[asyncio.Task] = set()
+
+    def on_wake() -> None:
+        if browser_tasks:
+            return
+        task = asyncio.create_task(open_browser())
+        browser_tasks.add(task)
+        task.add_done_callback(browser_tasks.discard)
+
     bridge = AudioBridge(
         config,
-        on_wake=(lambda: opener.open()) if opener else None,
+        on_wake=on_wake if opener else None,
     )
 
     def _stop(*_args: object) -> None:

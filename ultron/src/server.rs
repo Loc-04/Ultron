@@ -18,6 +18,8 @@
 //! | `/api/dashboard` | GET | bearer | the activity dashboard |
 //! | `/api/pipeline/export` | GET | bearer | export the corpus |
 //! | `/api/session` | POST | bearer | exchange a token for a cookie |
+//! | `/api/session/handoff` | POST | bearer | mint a single-use login code |
+//! | `/api/session/redeem` | POST | none | exchange a code for the cookie |
 //! | `/api/events` | GET (WS) | cookie | the browser event stream |
 //! | `/api/audio` | GET (WS) | bearer | the Python audio bridge |
 //!
@@ -114,6 +116,19 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 /// The capacity of the per-session event broadcast channel.
 pub const VOICE_EVENT_CAPACITY: usize = 64;
+
+/// How long a browser-login handoff code stays valid, in seconds.
+pub const HANDOFF_TTL_SECS: u64 = 60;
+
+/// The most handoff codes that may be pending at once.
+///
+/// The store is bounded on purpose: minting is cheap, so without a cap a
+/// page could grow it without limit. When it is full the oldest code is
+/// dropped, which only ever invalidates an already-stale handoff.
+pub const MAX_PENDING_HANDOFFS: usize = 64;
+
+/// The length of a handoff code, in random bytes (rendered as hex).
+const HANDOFF_CODE_BYTES: usize = 32;
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -391,6 +406,11 @@ pub struct AppState {
     pub voice: RwLock<VoiceStatus>,
     /// The recent events, for the diagnostics.
     pub recent_events: Mutex<crate::voice::EventRing>,
+    /// The pending browser-login handoff codes, keyed by code.
+    ///
+    /// Each entry records when it was minted so it can expire. The map is
+    /// bounded to [`MAX_PENDING_HANDOFFS`]; see [`AppState::mint_handoff`].
+    pub handoffs: Mutex<HashMap<String, Instant>>,
 }
 
 /// The status of the voice subsystem.
@@ -457,6 +477,7 @@ impl AppState {
             stopping: AtomicBool::new(false),
             voice: RwLock::new(VoiceStatus::default()),
             recent_events: Mutex::new(crate::voice::EventRing::new(64)),
+            handoffs: Mutex::new(HashMap::new()),
         }))
     }
 
@@ -578,6 +599,112 @@ impl AppState {
             self.release_slot();
         }
     }
+
+    /// Mint a single-use browser-login handoff code.
+    ///
+    /// The code is 32 crypto-random bytes, rendered as hex. It expires
+    /// after [`HANDOFF_TTL_SECS`] and is consumed at most once by
+    /// [`Self::redeem_handoff`]. Expired codes are pruned first, and when
+    /// the store is still full at [`MAX_PENDING_HANDOFFS`] the oldest
+    /// pending code is dropped.
+    ///
+    /// # Errors
+    ///
+    /// Fails with `500` when the operating system's random source is
+    /// unavailable; a handoff code must never fall back to a weak source.
+    pub async fn mint_handoff(&self) -> ApiResult<(String, u64)> {
+        let mut code = [0u8; HANDOFF_CODE_BYTES];
+        fill_secure_random(&mut code).map_err(|error| {
+            ApiError::internal(format!("a secure random source is unavailable: {error}"))
+        })?;
+        let code: String = code.iter().map(|byte| format!("{byte:02x}")).collect();
+
+        let mut handoffs = self.handoffs.lock().await;
+        let now = Instant::now();
+        let ttl = Duration::from_secs(HANDOFF_TTL_SECS);
+        handoffs.retain(|_, minted| now.duration_since(*minted) < ttl);
+        if handoffs.len() >= MAX_PENDING_HANDOFFS {
+            if let Some(oldest) = handoffs
+                .iter()
+                .min_by_key(|(_, minted)| **minted)
+                .map(|(key, _)| key.clone())
+            {
+                handoffs.remove(&oldest);
+            }
+        }
+        handoffs.insert(code.clone(), now);
+        Ok((code, HANDOFF_TTL_SECS))
+    }
+
+    /// Consume a handoff code, atomically.
+    ///
+    /// The code is removed only when it exists and has not expired, so a
+    /// code can be redeemed exactly once: two racing redemptions cannot
+    /// both succeed. An unknown or expired code returns `false`.
+    pub async fn redeem_handoff(&self, code: &str) -> bool {
+        let mut handoffs = self.handoffs.lock().await;
+        match handoffs.remove(code) {
+            Some(minted) => Instant::now().duration_since(minted) < Duration::from_secs(HANDOFF_TTL_SECS),
+            None => false,
+        }
+    }
+}
+
+/// Fill `bytes` from the operating system's cryptographic random source.
+///
+/// `std` has no stable random API, and the crate carries no random-number
+/// dependency, so the OS source is called directly: `getrandom(2)` on
+/// Linux, `arc4random_buf` on macOS/BSD, and `ProcessPrng` from
+/// `bcryptprimitives.dll` on Windows (which needs no runtime DLL beyond what
+/// every Windows process already loads).
+#[cfg(target_os = "linux")]
+fn fill_secure_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    use std::io::Read;
+    std::fs::File::open("/dev/urandom")?.read_exact(bytes)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
+fn fill_secure_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    unsafe extern "C" {
+        fn arc4random_buf(buffer: *mut std::ffi::c_void, size: usize);
+    }
+    // SAFETY: `bytes` is a valid, writable slice and `arc4random_buf` only
+    // writes `size` bytes into it.
+    unsafe { arc4random_buf(bytes.as_mut_ptr().cast(), bytes.len()) };
+    Ok(())
+}
+
+#[cfg(windows)]
+fn fill_secure_random(bytes: &mut [u8]) -> std::io::Result<()> {
+    #[link(name = "bcryptprimitives")]
+    unsafe extern "system" {
+        fn ProcessPrng(buffer: *mut u8, size: usize) -> i32;
+    }
+    // SAFETY: `bytes` is a valid, writable slice and `ProcessPrng` only
+    // writes `size` bytes into it. It is documented never to fail, but the
+    // return value is still checked so a failure is reported, not ignored.
+    let ok = unsafe { ProcessPrng(bytes.as_mut_ptr(), bytes.len()) };
+    if ok == 0 {
+        Err(std::io::Error::other("ProcessPrng reported no entropy"))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    windows
+)))]
+fn fill_secure_random(_bytes: &mut [u8]) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "no known secure random source for this platform",
+    ))
 }
 
 /// A short, non-cryptographic suffix for a request id.
@@ -778,8 +905,16 @@ async fn response_envelope(request: axum::extract::Request, next: Next) -> Respo
 /// hole: the handler compares the submitted token itself, in constant time,
 /// and refuses a mismatching `Origin`. The token is the credential; the
 /// middleware's job is to *repeat* that check for every later request.
+///
+/// `/api/session/redeem` is public for the same reason: the browser holds a
+/// short-lived, single-use handoff code rather than the token. The handler
+/// refuses a mismatching `Origin` before consuming the code, and the code
+/// itself is the credential.
 pub fn is_public_path(path: &str) -> bool {
-    matches!(path, "/api/health" | "/api/ready" | "/api/session")
+    matches!(
+        path,
+        "/api/health" | "/api/ready" | "/api/session" | "/api/session/redeem"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -825,6 +960,25 @@ pub struct CancelRequest {
 pub struct SessionRequest {
     /// The token to exchange.
     pub token: String,
+}
+
+/// The body of `/api/session/redeem`.
+///
+/// The browser-login handoff code is the only credential here: it was
+/// minted behind a bearer-authenticated call and is single-use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffRedeemRequest {
+    /// The handoff code to consume.
+    pub code: String,
+}
+
+/// The response of `/api/session/handoff`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HandoffResponse {
+    /// The single-use code.
+    pub code: String,
+    /// How long the code stays valid, in seconds.
+    pub expires_in: u64,
 }
 
 /// The body of `/api/pipeline/run`.
@@ -1488,6 +1642,65 @@ pub async fn session(
     Ok(response)
 }
 
+/// `POST /api/session/handoff` — mint a single-use browser-login code.
+///
+/// This is a bearer-protected endpoint: it is not in [`is_public_path`], so
+/// the middleware requires a bearer token or session cookie. The code it
+/// returns is short-lived (see [`HANDOFF_TTL_SECS`]) and can be redeemed
+/// once at [`redeem_handoff`], which is where the session cookie is set.
+pub async fn session_handoff(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<HandoffResponse>> {
+    if !bearer_token(&headers)
+        .is_some_and(|token| constant_time_eq(token, &state.config.token))
+    {
+        return Err(ApiError::unauthorized("browser handoff requires the local bearer credential"));
+    }
+    let (code, expires_in) = state.mint_handoff().await?;
+    Ok(Json(HandoffResponse { code, expires_in }))
+}
+
+/// `POST /api/session/redeem` — exchange a handoff code for the session cookie.
+///
+/// The endpoint is public because the browser has no bearer token yet; the
+/// handoff code *is* its credential. It still refuses a mismatching
+/// `Origin`, and a rejected origin never consumes the code: only a
+/// same-origin request reaches [`AppState::redeem_handoff`]. On success the
+/// cookie is identical to the one [`session`] sets, so every later request
+/// is authenticated the same way.
+pub async fn redeem_handoff(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<HandoffRedeemRequest>,
+) -> ApiResult<Response> {
+    // A code is only redeemed by a page that came from this service. The
+    // check is *before* consumption, so a cross-origin attempt cannot burn
+    // a code it does not own.
+    if !origin_matches_host(&headers) {
+        return Err(ApiError::forbidden(
+            "the request origin does not match the host of this service",
+        ));
+    }
+
+    if !state.redeem_handoff(request.code.trim()).await {
+        return Err(ApiError::unauthorized(
+            "the handoff code is not valid or has expired",
+        ));
+    }
+
+    let mut cookie = format!(
+        "{SESSION_COOKIE}={}",
+        urlencoding::encode(&state.config.token)
+    );
+    cookie.push_str("; Path=/; HttpOnly; SameSite=Strict; Max-Age=86400");
+    let mut response = Json(json!({"ok": true})).into_response();
+    if let Ok(value) = HeaderValue::from_str(&cookie) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    Ok(response)
+}
+
 // ---------------------------------------------------------------------------
 // Handlers — the browser event stream
 // ---------------------------------------------------------------------------
@@ -2099,6 +2312,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/dashboard", get(dashboard))
         .route("/api/pipeline/export", get(pipeline_export))
         .route("/api/session", post(session))
+        .route("/api/session/handoff", post(session_handoff))
+        .route("/api/session/redeem", post(redeem_handoff))
         .route("/api/events", get(events_ws))
         .route("/api/audio", get(audio_ws))
         .layer(middleware::from_fn_with_state(
@@ -2490,6 +2705,8 @@ mod tests {
         assert!(is_public_path("/api/health"));
         assert!(is_public_path("/api/ready"));
         assert!(is_public_path("/api/session"));
+        assert!(is_public_path("/api/session/redeem"));
+        assert!(!is_public_path("/api/session/handoff"));
         assert!(!is_public_path("/api/status"));
         assert!(!is_public_path("/api/events"));
         assert!(!is_public_path("/api/audio"));

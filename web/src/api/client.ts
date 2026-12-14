@@ -72,6 +72,14 @@ export async function createSession(token: string): Promise<void> {
   });
 }
 
+/** Redeem the launcher's short-lived, single-use browser code. */
+export async function redeemHandoff(code: string): Promise<void> {
+  await request('/api/session/redeem', {
+    method: 'POST',
+    body: JSON.stringify({ code }),
+  });
+}
+
 export async function health(): Promise<{ status: string; version?: string }> {
   return (await request('/api/health')) as { status: string; version?: string };
 }

@@ -19,7 +19,7 @@ import './styles.css';
 
 import { ApiError, cancel, dashboard, openEvents, recall, search, stopService } from './api/client';
 import { h, mount, type Child } from './dom';
-import { establishSession, probeSession } from './session';
+import { bootstrapSession, establishSession, probeSession } from './session';
 import { logEvent, newRequestId, state, subscribe, TABS, update, type Tab } from './store';
 import { badge, emptyState, notice } from './views/common';
 import { renderResult } from './views/query';
@@ -86,7 +86,7 @@ function tokenGate(): HTMLElement {
     h('h1', { class: 'gate-title', text: 'Ultron' }),
     h('p', {
       class: 'gate-hint',
-      text: 'Paste the access token printed by the launcher. It is exchanged for an HttpOnly cookie and is not stored in the page.',
+      text: 'Open Ultron through rusty-ultron and wake it to sign in automatically. No external API key or account is needed. Manual local access is available below.',
     }),
     lineBr(reason),
     form,
@@ -423,10 +423,17 @@ function loading(): HTMLElement {
 
 function start(): void {
   mount(root, loading());
-  void probeSession().then((result) => {
+  void bootstrapSession().then((result) => {
     update({ session: result, status: result.kind === 'ready' ? result.status : null });
     if (result.kind === 'ready') connectEvents();
   });
 }
 
 start();
+
+// A second wake navigates an already-open tab to `#handoff=...`. That is a
+// same-document navigation, so nothing above runs again; reload once so the
+// fresh, single-use code is redeemed instead of silently ignored.
+window.addEventListener('hashchange', () => {
+  if (new URLSearchParams(window.location.hash.slice(1)).has('handoff')) window.location.reload();
+});

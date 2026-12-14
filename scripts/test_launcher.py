@@ -129,6 +129,30 @@ class WakeOpensTheBrowser(TemporaryHome):
         self.assertEqual(opened.call_count, 1)
 
 
+class BrowserSessionHandoff(TemporaryHome):
+    def test_each_actual_open_mints_a_fresh_url_and_reused_tab_does_not(self) -> None:
+        from ultron_bridge_control import BrowserOpener
+
+        factory = Mock(side_effect=["http://127.0.0.1/#handoff=first", "http://127.0.0.1/#handoff=second"])
+        opener = BrowserOpener("http://127.0.0.1/", url_factory=factory)
+        with patch("ultron_bridge_control._open_url", return_value=True) as opened:
+            self.assertTrue(opener.open())
+            self.assertFalse(opener.open())
+            self.assertTrue(opener.open(force=True))
+        self.assertEqual(factory.call_count, 2)
+        self.assertEqual([call.args[0] for call in opened.call_args_list],
+                         ["http://127.0.0.1/#handoff=first", "http://127.0.0.1/#handoff=second"])
+
+    def test_failed_browser_launch_can_be_retried_immediately(self) -> None:
+        from ultron_bridge_control import BrowserOpener
+
+        opener = BrowserOpener("http://127.0.0.1/")
+        with patch("ultron_bridge_control._open_url", side_effect=[False, True]):
+            self.assertFalse(opener.open())
+            self.assertFalse(opener.opened)
+            self.assertTrue(opener.open())
+
+
 class PortConflict(TemporaryHome):
     def _launcher(self, **overrides):
         from ultron_launcher import Launcher, LauncherOptions

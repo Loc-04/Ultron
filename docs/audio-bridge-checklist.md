@@ -295,10 +295,19 @@ tests and TypeScript/Vite production build. Independently seeded temporary data
 through production ingestion and reran `check_consumer_parity.py` against this
 image: 49 passed, 0 failed, 0 errors in 6 seconds with real HTTP, CLI and Edge.
 The isolated container was removed. Voice models were absent in this fixture;
-real voice acceptance and online answer rendering remain Unverified. The
-Docker engine stopped responding during integration; the user elected to restart
-Docker Desktop themselves. Real audio, public-engine network contention and the
-later phase gates remain Unverified.
+real voice acceptance and online answer rendering remain Unverified. Earlier
+Docker failures were resolved before the final integration run. Real audio,
+public-engine network contention and later phase gates remain Unverified.
+
+## Automatic browser session follow-up (2026-12-13)
+
+In progress, not accepted: replace manual token entry during wake-driven browser
+opening with a short-lived, single-use sign-in code. The long-lived local service
+token stays in the bridge; the browser removes the code from the URL fragment
+before redeeming it for the existing HttpOnly cookie. The bridge requests a fresh
+code only when it actually opens a tab, off the audio event loop. Local launcher
+checks passed 20 tests and CLI compatibility passed 14 tests. The initial Web
+contract/build check passed; final service/browser acceptance is pending.
 
 ## Local test procedure
 

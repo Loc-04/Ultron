@@ -77,6 +77,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import urllib.error
 from dataclasses import dataclass, field
@@ -934,18 +935,21 @@ def run_against_real_service(
             ),
         )
 
-        devtools.evaluate(
-            """
-            (() => {
-              const input = document.querySelector('.token-input');
-              input.value = '__TOKEN__';
-              document.querySelector('.gate-form').requestSubmit();
-              return true;
-            })()
-            """.replace("__TOKEN__", token)
+        # Exercise the same one-use handoff as the Windows bridge. No manual
+        # token entry and no long-lived credential in the navigation URL.
+        handoff_request = urllib.request.Request(
+            base_url.rstrip('/') + '/api/session/handoff',
+            data=b'{}',
+            headers={'Authorization': f'Bearer {token}', 'Content-Type': 'application/json'},
+            method='POST',
         )
-        devtools.wait_until("!!document.querySelector('.shell')", timeout=25)
-        results.check("the real /api/session issues a usable cookie", True)
+        with urllib.request.urlopen(handoff_request, timeout=10) as response:
+            code = json.loads(response.read())['code']
+        launch_url = base_url.rstrip('/') + '/#' + urllib.parse.urlencode({'handoff': code})
+        devtools.call('Page.navigate', {'url': launch_url})
+        devtools.wait_until("!!document.querySelector('.shell') && location.hash === ''", timeout=25)
+        results.check("the one-use launch link opens the real session without manual token entry", True)
+        results.check("the browser removes the sign-in code from its URL", devtools.evaluate("location.hash === ''"))
 
         for label in ("Search", "Recall", "Dashboard", "Status"):
             results.check(
