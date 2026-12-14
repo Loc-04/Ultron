@@ -117,6 +117,9 @@ class Launcher:
 
         A second launcher must not start another microphone stream. It
         reports that Ultron is already running and leaves the stack alone.
+        After a hard crash the OS lock is released but its diagnostic
+        metadata still names the dead pid; that is a stale record, not a
+        live owner, so it is replaced in place before retrying.
         """
         ensure_dir(runtime_dir())
         lock = FileLock(launcher_lock_path(), role=LAUNCHER_ROLE)
@@ -128,12 +131,54 @@ class Launcher:
                 # A live launcher owns the stack. Reuse it instead of
                 # fighting over the microphone.
                 raise LauncherReuse(str(exc)) from exc
-            raise LauncherError(
-                "the launcher lock is held by a process that is no longer"
-                f" running: {exc}\n"
-                "  Remove the stale lock or stop the old launcher first."
-            ) from exc
+            if self._reset_abandoned_lock(owner):
+                try:
+                    lock.acquire()
+                except LockError as retry_exc:
+                    # The lock became owned between the two attempts.
+                    retry_owner = read_owner(launcher_lock_path())
+                    if retry_owner is not None and owner_matches(retry_owner):
+                        raise LauncherReuse(str(retry_exc)) from retry_exc
+                    raise LauncherError(str(retry_exc)) from retry_exc
+            else:
+                raise LauncherError(
+                    "the launcher lock is held by a process that could not be"
+                    f" identified: {exc}\n"
+                    "  Remove the stale lock or stop the old launcher first."
+                ) from exc
         self._lock = lock
+
+    @staticmethod
+    def _reset_abandoned_lock(owner: Any) -> bool:
+        """Clear metadata from a launcher that is known to be dead.
+
+        The OS file lock is the authority, so this is safe only after
+        `FileLock.acquire` failed and the recorded owner is demonstrably
+        dead. An unknown or unidentifiable owner is never overwritten:
+        another process may still own the lock.
+        """
+        if owner is None or not owner.known or owner.role != LAUNCHER_ROLE:
+            return False
+        if owner_matches(owner):
+            return False
+        path = launcher_lock_path()
+        # Replace through an exclusive create: if any process is holding the
+        # old file, os.replace on Windows fails with PermissionError and the
+        # launcher reports the conflict instead of racing it.
+        scratch = path.with_name(path.name + ".recovery")
+        try:
+            with scratch.open("x", encoding="utf-8") as handle:
+                handle.write("")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(scratch, path)
+            return True
+        except (OSError, ValueError):
+            try:
+                scratch.unlink()
+            except OSError:
+                pass
+            return False
 
     def prepare_token(self) -> str:
         """Create or read the bearer token."""

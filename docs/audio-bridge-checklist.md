@@ -307,7 +307,29 @@ token stays in the bridge; the browser removes the code from the URL fragment
 before redeeming it for the existing HttpOnly cookie. The bridge requests a fresh
 code only when it actually opens a tab, off the audio event loop. Local launcher
 checks passed 20 tests and CLI compatibility passed 14 tests. The initial Web
-contract/build check passed; final service/browser acceptance is pending.
+contract/build check passed.
+
+Final packaged service/browser acceptance passed on 2026-12-14: the runtime
+image was rebuilt with the same-document handoff reload and
+`check_consumer_parity.py` reported 50 passed, 0 failed, 0 errors against
+real HTTP, Python CLI and headless Edge. The one-use link cleared its URL
+fragment, the refreshed tab kept its session cookie, and the populated
+offline search/corpus parity held. Online answer rendering, voice paths and
+device acceptance were not exercised.
+
+### Crash recovery follow-up (2026-12-14)
+
+- The launcher no longer treats abandoned launcher-lock metadata as a fatal
+  manual-cleanup error. After a hard launcher exit the OS lock is released,
+  but the file can still name the dead pid. A relaunch now verifies that the
+  recorded owner is dead and that the metadata role is this launcher, then
+  replaces the file through an exclusive `.recovery` swap. An unknown owner,
+  a different role, a live owner, or a competing recovery file leaves the
+  lock untouched and reports the conflict. This closes the automatic-recovery
+  half of P2-11; the full crash scenario still needs a real-service run.
+- `scripts/test_launcher.py` now covers the abandoned-owner recovery, the
+  unknown-owner refusal, the on-disk exclusive swap and the failed-swap
+  guard. 23 launcher tests pass locally.
 
 ## Local test procedure
 

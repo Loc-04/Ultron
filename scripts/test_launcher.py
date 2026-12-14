@@ -35,6 +35,7 @@ sys.path.insert(0, str(SCRIPTS))
 from ultron_audio_bridge import AudioBridge, BridgeConfig  # noqa: E402
 from ultron_client import ServiceError  # noqa: E402
 from ultron_lock import LockError  # noqa: E402
+from ultron_paths import launcher_lock_path  # noqa: E402
 
 
 class TemporaryHome(unittest.TestCase):
@@ -205,17 +206,64 @@ class PortConflict(TemporaryHome):
             launcher.start()
         self.assertTrue(launcher.reused)
 
-    def test_a_stale_lock_is_an_error_not_silent_reuse(self) -> None:
+    def test_an_abandoned_launcher_lock_is_recovered_without_manual_cleanup(self) -> None:
+        from ultron_launcher import Launcher, LauncherOptions
+
+        launcher = Launcher(LauncherOptions(quiet=True))
+        owner = Mock(known=True, pid=999_999, role="ultron-launcher")
+        lock = Mock()
+        with patch("ultron_launcher.FileLock", return_value=lock), patch(
+            "ultron_launcher.read_owner", return_value=owner
+        ), patch("ultron_launcher.owner_matches", return_value=False), patch.object(
+            launcher, "prepare_token", return_value="t"
+        ), patch.object(launcher, "ensure_docker"), patch.object(
+            launcher, "ensure_service_image"
+        ), patch.object(
+            launcher, "make_client"
+        ), patch("ultron_launcher.service_running", return_value=True):
+            lock.acquire.side_effect = [LockError("held"), None]
+            launcher.start()
+        self.assertTrue(launcher.reused)
+        self.assertEqual(lock.acquire.call_count, 2)
+        self.assertTrue(launcher_lock_path().read_text(encoding="utf-8") == "")
+
+    def test_an_unknown_lock_holder_is_never_overwritten(self) -> None:
         from ultron_launcher import LauncherError
 
         launcher = self._launcher()
-        owner = Mock(known=True, pid=999_999)
         with patch("ultron_launcher.FileLock.acquire", side_effect=LockError("held")), patch(
-            "ultron_launcher.read_owner", return_value=owner
-        ), patch("ultron_launcher.owner_matches", return_value=False):
+            "ultron_launcher.read_owner", return_value=None
+        ):
             with self.assertRaises(LauncherError) as caught:
                 launcher.start()
-        self.assertIn("no longer", str(caught.exception))
+        self.assertIn("could not be identified", str(caught.exception))
+
+    def test_a_dead_launcher_metadata_file_is_replaced_through_an_exclusive_swap(self) -> None:
+        from ultron_launcher import Launcher
+
+        launcher = self._launcher()
+        owner = Mock(known=True, pid=999_999, role="ultron-launcher")
+        path = launcher_lock_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"dead": true}', encoding="utf-8")
+        with patch("ultron_launcher.read_owner", return_value=owner), patch(
+            "ultron_launcher.owner_matches", return_value=False
+        ), patch("ultron_launcher.FileLock.acquire", side_effect=[LockError("held"), None]):
+            self.assertTrue(launcher._reset_abandoned_lock(owner))
+        self.assertEqual(path.read_text(encoding="utf-8"), "")
+        self.assertFalse(path.with_name(path.name + ".recovery").exists())
+
+    def test_a_conflicting_scratch_file_does_not_let_recovery_continue(self) -> None:
+        launcher = self._launcher()
+        owner = Mock(known=True, pid=999_999, role="ultron-launcher")
+        path = launcher_lock_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text('{"dead": true}', encoding="utf-8")
+        scratch = path.with_name(path.name + ".recovery")
+        scratch.write_text("another launcher is recovering", encoding="utf-8")
+        with patch("ultron_launcher.owner_matches", return_value=False):
+            self.assertFalse(launcher._reset_abandoned_lock(owner))
+        self.assertEqual(path.read_text(encoding="utf-8"), '{"dead": true}')
 
 
 class Readiness(TemporaryHome):
