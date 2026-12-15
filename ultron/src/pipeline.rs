@@ -1060,6 +1060,46 @@ fn distinct_values(conn: &Connection, sql: &str) -> Result<Vec<String>> {
     Ok(rows)
 }
 
+/// The active filter as SQL clauses over the `u` (unit) alias, plus the
+/// values to bind.
+///
+/// The clauses are built with sequential placeholders so that the same
+/// fragment can be reused by every query in the read model, whether zero,
+/// one or all filters are supplied.
+fn filter_clause(filter: &DashboardFilter) -> (Vec<String>, Vec<rusqlite::types::Value>) {
+    let mut clauses: Vec<String> = Vec::new();
+    let mut values: Vec<rusqlite::types::Value> = Vec::new();
+    if let Some(kind) = &filter.kind {
+        clauses.push(format!("u.kind = ?{}", values.len() + 1));
+        values.push(rusqlite::types::Value::Text(kind.clone()));
+    }
+    if let Some(source) = &filter.source {
+        clauses.push(format!("u.source = ?{}", values.len() + 1));
+        values.push(rusqlite::types::Value::Text(source.clone()));
+    }
+    if let Some(query_id) = filter.query_id {
+        clauses.push(format!(
+            "EXISTS (SELECT 1 FROM unit_query uq WHERE uq.unit_id = u.id AND uq.query_id = ?{})",
+            values.len() + 1
+        ));
+        values.push(rusqlite::types::Value::Integer(query_id));
+    }
+    if let Some(since) = filter.since {
+        clauses.push(format!("u.created_at >= ?{}", values.len() + 1));
+        values.push(rusqlite::types::Value::Integer(since));
+    }
+    (clauses, values)
+}
+
+/// Wrap clauses into a ` WHERE …` fragment, or nothing when none are active.
+fn where_from(clauses: &[String]) -> String {
+    if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    }
+}
+
 /// The dashboard read model.
 ///
 /// This is the **simple public API**: it returns the whole dashboard as
@@ -1071,14 +1111,27 @@ pub fn dashboard(conn: &Connection) -> Result<Value> {
 /// The dashboard read model, with a filter applied.
 pub fn dashboard_filtered(conn: &Connection, filter: &DashboardFilter) -> Result<Value> {
     let period = events::Period::All;
+    let (clauses, filter_values) = filter_clause(filter);
+    let where_sql = where_from(&clauses);
+    let params = rusqlite::params_from_iter(filter_values.iter());
+    let evidence_params = rusqlite::params_from_iter(filter_values.iter());
 
     // --- The counts --------------------------------------------------------
     let (total_units, total_queries, total_raw, total_evidence) = {
-        let total_units: i64 = conn.query_row("SELECT count(*) FROM unit", [], |r| r.get(0))?;
+        let total_units: i64 = conn.query_row(
+            &format!("SELECT count(*) FROM unit u{where_sql}"),
+            params,
+            |r| r.get(0),
+        )?;
         let total_queries: i64 = conn.query_row("SELECT count(*) FROM query_log", [], |r| r.get(0))?;
         let total_raw: i64 = conn.query_row("SELECT count(*) FROM raw_capture", [], |r| r.get(0))?;
-        let total_evidence: i64 =
-            conn.query_row("SELECT count(*) FROM evidence_lineage", [], |r| r.get(0))?;
+        let total_evidence: i64 = conn.query_row(
+            &format!(
+                "SELECT count(*) FROM evidence_lineage e JOIN unit u ON u.id = e.unit_id{where_sql}"
+            ),
+            evidence_params,
+            |r| r.get(0),
+        )?;
         (
             total_units,
             total_queries,
@@ -1097,8 +1150,29 @@ pub fn dashboard_filtered(conn: &Connection, filter: &DashboardFilter) -> Result
     let engine_date = events::EngineDateHeatmap::build(conn, period)?;
 
     // --- The breakdowns ----------------------------------------------------
-    let by_kind = breakdown(conn, "SELECT kind AS label, count(*) AS n FROM unit GROUP BY kind ORDER BY n DESC")?;
-    let by_source = breakdown(conn, "SELECT source AS label, count(*) AS n FROM unit WHERE source <> '' GROUP BY source ORDER BY n DESC")?;
+    let by_kind_params = rusqlite::params_from_iter(filter_values.iter());
+    let by_kind = breakdown(
+        conn,
+        &format!(
+            "SELECT u.kind AS label, count(*) AS n FROM unit u{where_sql} GROUP BY u.kind ORDER BY n DESC"
+        ),
+        by_kind_params,
+    )?;
+    let by_source_params = rusqlite::params_from_iter(filter_values.iter());
+    // The source breakdown never lists the empty source, whether or not the
+    // caller narrowed the source: an unlabelled unit is not a source.
+    let mut source_clauses: Vec<String> = clauses.clone();
+    if filter.source.is_none() {
+        source_clauses.push("u.source <> ''".to_string());
+    }
+    let source_where = where_from(&source_clauses);
+    let by_source = breakdown(
+        conn,
+        &format!(
+            "SELECT u.source AS label, count(*) AS n FROM unit u{source_where} GROUP BY u.source ORDER BY n DESC"
+        ),
+        by_source_params,
+    )?;
 
     // --- The filter options ------------------------------------------------
     let options = filter_options(conn)?;
@@ -1175,15 +1249,69 @@ pub fn dashboard_filtered(conn: &Connection, filter: &DashboardFilter) -> Result
         "pipeline": {
             "runs": recent_runs,
             "untraced_unit_ids": untraced,
+            "latency": latency_stats(conn)?,
         },
     }))
 }
 
+/// Measure query latency from the recorded query log.
+fn latency_stats(conn: &Connection) -> Result<Value> {
+    let SqlSample {
+        sample_count,
+        samples,
+    } = latency_samples(conn)?;
+    if samples.is_empty() {
+        return Ok(json!({
+            "metric": "query elapsed_ms",
+            "unit": "ms",
+            "sample_count": 0,
+            "p50_ms": null,
+            "p95_ms": null,
+            "status": "no_data",
+        }));
+    }
+    let percentile = |fraction: f64| -> i64 {
+        let rank = ((samples.len() as f64 - 1.0) * fraction).ceil() as usize;
+        samples[rank.min(samples.len() - 1)]
+    };
+    Ok(json!({
+        "metric": "query elapsed_ms",
+        "unit": "ms",
+        "sample_count": sample_count,
+        "p50_ms": percentile(0.5),
+        "p95_ms": percentile(0.95),
+        "status": "measured",
+    }))
+}
+
+struct SqlSample {
+    sample_count: i64,
+    samples: Vec<i64>,
+}
+
+fn latency_samples(conn: &Connection) -> Result<SqlSample> {
+    let mut stmt = conn.prepare(
+        "SELECT elapsed_ms FROM query_log
+         WHERE elapsed_ms > 0 ORDER BY elapsed_ms LIMIT 1000",
+    )?;
+    let values = stmt
+        .query_map([], |r| r.get::<_, i64>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(SqlSample {
+        sample_count: values.len() as i64,
+        samples: values,
+    })
+}
+
 /// A labelled breakdown.
-fn breakdown(conn: &Connection, sql: &str) -> Result<Vec<Value>> {
+fn breakdown(
+    conn: &Connection,
+    sql: &str,
+    params: impl rusqlite::Params,
+) -> Result<Vec<Value>> {
     let mut stmt = conn.prepare(sql)?;
     let rows = stmt
-        .query_map([], |r| {
+        .query_map(params, |r| {
             Ok(json!({ "label": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)? }))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1200,6 +1328,12 @@ pub fn export_json(conn: &Connection) -> Result<String> {
     Ok(serde_json::to_string_pretty(&value)?)
 }
 
+/// Export the dashboard as JSON, with the same filters the UI accepts.
+pub fn export_json_filtered(conn: &Connection, filter: &DashboardFilter) -> Result<String> {
+    let value = dashboard_filtered(conn, filter)?;
+    Ok(serde_json::to_string_pretty(&value)?)
+}
+
 /// Export the dashboard as CSV.
 ///
 /// The CSV is the *evidence* rows — one line per cleaned piece of evidence,
@@ -1210,17 +1344,30 @@ pub fn export_json(conn: &Connection) -> Result<String> {
 /// The header is always written, even when there are no rows, so the file
 /// is always parseable.
 pub fn export_csv(conn: &Connection) -> Result<String> {
-    let mut out = String::new();
-    out.push_str("evidence_id,raw_id,unit_id,query_id,engine,quality,url,title,captured_at,cleaned_at\n");
+    export_csv_filtered(conn, &DashboardFilter::default())
+}
 
-    let mut stmt = conn.prepare(
+/// Export evidence rows through the same filter as the dashboard.
+pub fn export_csv_filtered(
+    conn: &Connection,
+    filter: &DashboardFilter,
+) -> Result<String> {
+    let mut out = String::new();
+    out.push_str("evidence_id,raw_id,unit_id,query_id,engine,quality,url,title,captured_at,cleaned_at\r\n");
+
+    let (clauses, filter_values) = filter_clause(filter);
+    let where_sql = where_from(&clauses);
+    let params = rusqlite::params_from_iter(filter_values.iter());
+    let sql = format!(
         "SELECT e.id, e.raw_id, e.unit_id, e.query_id, e.engine, e.quality,
                 r.url, r.title, r.captured_at, e.cleaned_at
          FROM evidence_lineage e
-         JOIN raw_capture r ON r.id = e.raw_id
-         ORDER BY e.id",
-    )?;
-    let rows = stmt.query_map([], |r| {
+         JOIN unit u ON u.id = e.unit_id
+         JOIN raw_capture r ON r.id = e.raw_id{where_sql}
+         ORDER BY e.id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(params, |r| {
         Ok((
             r.get::<_, i64>(0)?,
             r.get::<_, i64>(1)?,
@@ -1238,7 +1385,7 @@ pub fn export_csv(conn: &Connection) -> Result<String> {
     for row in rows {
         let (eid, raw_id, unit_id, query_id, engine, quality, url, title, captured_at, cleaned_at) = row?;
         out.push_str(&format!(
-            "{eid},{raw_id},{},{},{},{quality:.4},{},{},{captured_at},{cleaned_at}\n",
+            "{eid},{raw_id},{},{},{},{quality:.4},{},{},{captured_at},{cleaned_at}\r\n",
             csv_field(&unit_id.map(|v| v.to_string()).unwrap_or_default()),
             csv_field(&query_id.map(|v| v.to_string()).unwrap_or_default()),
             csv_field(&engine),
@@ -1267,11 +1414,11 @@ pub fn export_runs_csv(conn: &Connection) -> Result<String> {
     let mut out = String::new();
     out.push_str(
         "run_id,status,units_seen,queries_seen,units_added,\
-         raw_captured,evidence_created,quality_score,error\n",
+         raw_captured,evidence_created,quality_score,error\r\n",
     );
     for report in runs(conn, 1_000)? {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{:.4},{}\n",
+            "{},{},{},{},{},{},{},{:.4},{}\r\n",
             report.run_id,
             report.status.map(|s| s.as_str()).unwrap_or("unknown"),
             report.units_seen,

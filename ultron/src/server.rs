@@ -989,6 +989,31 @@ pub struct PipelineRequest {
     pub query: Option<String>,
 }
 
+/// Accepted query parameters for the shared dashboard read model.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DashboardQuery {
+    pub kind: Option<String>,
+    pub source: Option<String>,
+    pub query_id: Option<i64>,
+    pub since: Option<i64>,
+    pub format: Option<String>,
+}
+
+impl DashboardQuery {
+    /// The same filter the core dashboard uses.
+    pub fn into_pipeline(self) -> crate::pipeline::DashboardFilter {
+        crate::pipeline::DashboardFilter {
+            kind: self.kind.filter(|value| !value.is_empty()),
+            source: self.source.filter(|value| !value.is_empty()),
+            query_id: self.query_id,
+            since: self.since,
+        }
+    }
+}
+
+/// The export accepts the dashboard filters plus an output format.
+pub type ExportQuery = DashboardQuery;
+
 /// A search hit, in the shape the browser expects.
 ///
 /// `Deserialize` is derived so the contract test can round-trip the real
@@ -1578,11 +1603,15 @@ pub async fn pipeline_run(
 }
 
 /// `GET /api/dashboard` — the activity dashboard.
-pub async fn dashboard(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+pub async fn dashboard(
+    State(state): State<Arc<AppState>>,
+    Query(filter): Query<DashboardQuery>,
+) -> ApiResult<Json<Value>> {
     let db = state.db.clone();
+    let filter = filter.into_pipeline();
     let value = tokio::task::spawn_blocking(move || {
         let guard = db.blocking_lock();
-        crate::pipeline::dashboard(&guard)
+        crate::pipeline::dashboard_filtered(&guard, &filter)
     })
     .await
     .map_err(|error| ApiError::internal(format!("the dashboard task failed: {error}")))?
@@ -1591,19 +1620,35 @@ pub async fn dashboard(State(state): State<Arc<AppState>>) -> ApiResult<Json<Val
     Ok(Json(value))
 }
 
-/// `GET /api/pipeline/export` — export the corpus.
-pub async fn pipeline_export(State(state): State<Arc<AppState>>) -> ApiResult<Json<Value>> {
+/// `GET /api/pipeline/export` — export the corpus as JSON or CSV.
+pub async fn pipeline_export(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ExportQuery>,
+) -> ApiResult<Response> {
+    let format = query.format.clone().unwrap_or_else(|| "json".into());
+    let format = format.trim().to_ascii_lowercase();
+    if !matches!(format.as_str(), "json" | "csv") {
+        return Err(ApiError::bad_request(
+            "format must be either 'json' or 'csv'",
+        ));
+    }
     let db = state.db.clone();
-    let value = tokio::task::spawn_blocking(move || {
+    let filter = query.into_pipeline();
+    let (content_type, body) = tokio::task::spawn_blocking(move || {
         let guard = db.blocking_lock();
-        crate::pipeline::export_json(&guard)
-            .and_then(|text| serde_json::from_str::<Value>(&text).map_err(Into::into))
+        if format == "csv" {
+            crate::pipeline::export_csv_filtered(&guard, &filter)
+                .map(|text| ("text/csv; charset=utf-8", text))
+        } else {
+            crate::pipeline::export_json_filtered(&guard, &filter)
+                .map(|text| ("application/json; charset=utf-8", text))
+        }
     })
     .await
     .map_err(|error| ApiError::internal(format!("the export task failed: {error}")))?
     .map_err(|error| ApiError::internal(format!("the export failed: {error}")))?;
 
-    Ok(Json(value))
+    Ok(([(header::CONTENT_TYPE, content_type)], body).into_response())
 }
 
 // ---------------------------------------------------------------------------

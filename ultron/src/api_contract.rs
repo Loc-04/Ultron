@@ -339,6 +339,17 @@ pub fn contract() -> Vec<Schema> {
             ],
         ),
         object(
+            "DashboardQuery",
+            "server::DashboardQuery",
+            vec![
+                optional("kind", "Option<String>", nullable(string())),
+                optional("source", "Option<String>", nullable(string())),
+                optional("query_id", "Option<i64>", nullable(integer())),
+                optional("since", "Option<i64>", nullable(integer())),
+                optional("format", "Option<String>", nullable(string())),
+            ],
+        ),
+        object(
             "PipelineRequest",
             "server::PipelineRequest",
             vec![optional(

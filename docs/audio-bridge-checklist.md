@@ -331,6 +331,51 @@ device acceptance were not exercised.
   unknown-owner refusal, the on-disk exclusive swap and the failed-swap
   guard. 23 launcher tests pass locally.
 
+## Dashboard filtering and export follow-up (2026-12-14)
+
+The P6 read model now applies the same filters to unit totals, evidence
+counts, kind/source breakdowns and evidence exports. `/api/dashboard` and
+`/api/pipeline/export` accept `kind`, `source`, `query_id` and `since`;
+exports add `format=csv|json`. CSV uses RFC 4180 quoting, and the dashboard
+reports query latency as `p50_ms`/`p95_ms` with a distinct `no_data` status
+instead of fabricating zero from an empty corpus. The generated Web/Python
+wire types now include `DashboardQuery`.
+
+### Independent review of that change (2026-12-15)
+
+The change could not be trusted as delivered: the committed gate was not the
+state of the tree. Three defects were found and fixed before it was recorded
+as evidence.
+
+| # | Defect | Observed | Fix |
+|---|---|---|---|
+| 1 | The tree did not compile | `error: character literal may only contain one codepoint` at `pipeline.rs:1424`, because `csv_field` tested `'\r\n'` | the test is `'\n'` or `'\r'` again, and rows still end in CRLF |
+| 2 | Every line in `pipeline.rs` changed | 1565 LF-only lines against 1399 CRLF lines in `HEAD`, so the diff claimed 1565/1399 instead of ~200 | the file was renormalised back to CRLF; `-w` diff is 185/17 |
+| 3 | The CSV filter test could not fail | it read an export with *no* rows and asserted a URL was absent, so it passed on an empty file | the test now seeds two captures through `ingest_with_raw` and asserts the unfiltered export contains both pages, the filtered CSV and the filtered JSON contain only the matching one |
+| 4 | The source breakdown dropped the empty-source exclusion when a source filter was set | `by_source` would have listed `''` for a `source` filter that matched an unlabelled unit | the `u.source <> ''` guard is applied whenever the caller did not filter by source |
+| 5 | A P1 doc comment had drifted onto the new P6 test | the token-length test lost its own description | the comment was moved back to `the_token_length_rule_refuses_short_tokens` |
+| 6 | The WHERE-clause builder was duplicated | the dashboard and the export each built the placeholders by hand | one `filter_clause` / `where_from` pair is now shared; `ensure_tables` joins migrations with `"\n"` again |
+
+Verified in Docker this session (`docker compose run --rm build`, temporary
+data root, no user database or model mutation):
+
+| Check | Observed | Outcome |
+|---|---|---|
+| Full offline gate | `GATE PASSED`, 11/11 steps, 57 s | Passed |
+| L1 library | 183 passed, 0 failed | Passed |
+| P1 service HTTP | 24 passed, 0 failed | Passed |
+| Search response contract | 12 passed, 0 failed | Passed |
+| L2 corpus behaviour | 10 passed, 0 failed | Passed |
+| Audio protocol | 3 passed, 0 failed, 1 ignored (model-backed) | Passed |
+| Generated wire drift | `--check` clean | Passed |
+| CLI contract / launcher | 14 CLI tests `OK`; 23 launcher tests `OK` | Passed |
+
+Still **Unverified** (and not claimed here): the Web UI has no filter
+controls yet, so nobody has filtered the dashboard in a browser; the CLI
+`export` command still requests JSON with no filter flags; populated
+cross-consumer filtering, a live engine under contention, and every hardware
+gate (real clap, speech accuracy, audibility) remain open.
+
 ## Local test procedure
 
 Run from the repository root with Docker Desktop running. The Python virtual

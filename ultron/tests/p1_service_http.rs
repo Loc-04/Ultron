@@ -105,6 +105,16 @@ impl Fixture {
         auth: Option<&str>,
         cookie: Option<&str>,
     ) -> (StatusCode, Value, Option<String>) {
+        let (status, value, request_id, _body) = self.get_with_body(path, auth, cookie).await;
+        (status, value, request_id)
+    }
+
+    async fn get_with_body(
+        &self,
+        path: &str,
+        auth: Option<&str>,
+        cookie: Option<&str>,
+    ) -> (StatusCode, Value, Option<String>, String) {
         let mut request = Request::builder().method("GET").uri(path);
         if let Some(token) = auth {
             request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
@@ -112,7 +122,35 @@ impl Fixture {
         if let Some(cookie) = cookie {
             request = request.header(header::COOKIE, cookie);
         }
-        self.call(request.body(Body::empty()).unwrap()).await
+        let (status, value, request_id) = self.call(request.body(Body::empty()).unwrap()).await;
+        let body = value.to_string();
+        (status, value, request_id, body)
+    }
+
+    /// Fetch an export and assert the content type, returning the body.
+    async fn export_csv(&self, path: &str) -> String {
+        let response = router(self.state.clone())
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("router response");
+        assert_eq!(response.status(), StatusCode::OK, "export failed: {path}");
+        assert!(
+            response.headers()[header::CONTENT_TYPE]
+                .to_str()
+                .expect("content type")
+                .starts_with("text/csv"),
+            "the CSV export must declare its content type"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+            .await
+            .expect("body");
+        String::from_utf8(bytes.to_vec()).expect("utf-8 csv")
     }
 
     async fn raw_post(
@@ -945,6 +983,160 @@ async fn the_web_client_is_served_when_configured() {
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&body).contains("not_found"));
+}
+
+/// P6: dashboard and export filters must actually affect the read model,
+/// and measured latency must stay distinct from an unmeasured corpus.
+#[tokio::test]
+async fn dashboard_and_export_apply_the_same_filters() {
+    let fixture = Fixture::new("p6-dashboard-filters");
+    let query_id = {
+        let db = fixture.state.db.lock().await;
+        let qid = ultron::ingest::log_query(&db, "quasar fixture", "web", 1, 40)
+            .expect("log isolated query");
+        let web = ultron::unit::UnitMeta {
+            kind: ultron::schema::UnitKind::Web,
+            title: "Web quasar".into(),
+            url: "https://example.test/quasar".into(),
+            source: "fixture".into(),
+            origin_at: None,
+        };
+        let note = ultron::unit::UnitMeta {
+            kind: ultron::schema::UnitKind::Note,
+            title: "Note quasar".into(),
+            url: String::new(),
+            source: "user".into(),
+            origin_at: None,
+        };
+        assert!(ultron::unit::insert_or_get(&db, &web, "web quasar body").unwrap().1);
+        assert!(ultron::unit::insert_or_get(&db, &note, "note quasar body").unwrap().1);
+
+        // Evidence rows, through the real fetch-to-evidence bridge, so the
+        // CSV export has rows that a filter must actually remove.
+        let options = ultron::pipeline::PipelineOptions::default();
+        let web_body = "Quasar observations come from the fixture corpus page. ".repeat(8);
+        // The evidence hash covers the text alone, so two captures with the
+        // same words would collapse to one lineage row; distinct text keeps
+        // both provenances.
+        let note_body = "A private note about the same quasar fixture. ".repeat(8);
+        ultron::pipeline::ingest_with_raw(
+            &db,
+            Some(qid),
+            "Web quasar",
+            "https://example.test/quasar",
+            "fixture",
+            &web_body,
+            None,
+            &options,
+        )
+        .unwrap();
+        ultron::pipeline::ingest_with_raw(
+            &db,
+            Some(qid),
+            "Note quasar",
+            "https://example.test/note-only",
+            "user",
+            &note_body,
+            None,
+            &options,
+        )
+        .unwrap();
+        qid
+    };
+
+    let (status, all, _, body) = fixture.get_with_body("/api/dashboard", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "dashboard failed: {body}");
+    let total_units = all["totals"]["units"].as_i64().expect("unit total");
+    assert!(total_units >= 4, "both seeded units and both captures are counted: {body}");
+    assert!(all["totals"]["evidence"].as_i64().unwrap_or(0) >= 1, "evidence: {body}");
+    assert_eq!(all["pipeline"]["latency"]["status"], "measured");
+    assert_eq!(all["pipeline"]["latency"]["sample_count"], 1);
+    assert_eq!(all["pipeline"]["latency"]["p50_ms"], 40);
+    assert_eq!(all["pipeline"]["latency"]["p95_ms"], 40);
+
+    let (status, filtered, _, filtered_body) = fixture
+        .get_with_body("/api/dashboard?kind=note&source=user", Some(TOKEN), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "filtered dashboard failed: {filtered_body}");
+    assert_eq!(filtered["totals"]["units"], 1);
+    assert_eq!(filtered["filter"]["requested"]["kind"], "note");
+    assert_eq!(filtered["breakdown"]["by_kind"][0]["label"], "note");
+    assert_eq!(filtered["breakdown"]["by_source"][0]["label"], "user");
+
+    let (status, by_query, _) = fixture
+        .get(
+            &format!("/api/dashboard?query_id={query_id}"),
+            Some(TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        by_query["totals"]["units"], 2,
+        "only the query-linked capture units survive the query filter"
+    );
+    assert_eq!(by_query["filter"]["requested"]["query_id"], query_id);
+
+    // Unfiltered CSV: both capture pages are exported, with CRLF rows.
+    let all_csv = fixture.export_csv("/api/pipeline/export?format=csv").await;
+    assert!(all_csv.starts_with("evidence_id,raw_id,unit_id,query_id,"));
+    assert!(all_csv.contains("https://example.test/quasar"), "{all_csv}");
+    assert!(all_csv.contains("https://example.test/note-only"), "{all_csv}");
+    let data_rows = all_csv.lines().skip(1).filter(|line| !line.is_empty()).count();
+    assert!(data_rows >= 2, "the evidence export has rows: {all_csv}");
+    assert!(all_csv.contains("\r\n"), "RFC 4180 rows are CRLF");
+
+    // The same filter as the dashboard: only the `user`-sourced page stays.
+    let filtered_csv = fixture
+        .export_csv("/api/pipeline/export?format=csv&source=user")
+        .await;
+    assert!(filtered_csv.contains("https://example.test/note-only"), "{filtered_csv}");
+    assert!(!filtered_csv.contains("https://example.test/quasar"), "{filtered_csv}");
+
+    // JSON export honours the filter too, instead of always dumping everything.
+    let status_and_body = fixture
+        .get_with_body("/api/pipeline/export?format=json&source=user", Some(TOKEN), None)
+        .await;
+    assert_eq!(
+        status_and_body.0,
+        StatusCode::OK,
+        "json export failed: {}",
+        status_and_body.1
+    );
+    let json_units = status_and_body.1["totals"]["units"]
+        .as_i64()
+        .expect("filtered unit total");
+    assert_eq!(
+        json_units, 2,
+        "source=user keeps the note unit and the user-engine capture unit, and nothing else: {}",
+        serde_json::to_string(&status_and_body.1).unwrap()
+    );
+    assert!(json_units < total_units, "the export is filtered, not a full dump");
+    let sources = status_and_body.1["breakdown"]["by_source"]
+        .as_array()
+        .expect("by_source")
+        .iter()
+        .map(|row| row["label"].as_str().unwrap_or_default().to_string())
+        .collect::<Vec<_>>();
+    assert_eq!(sources, vec!["user".to_string()]);
+    assert_eq!(status_and_body.1["filter"]["requested"]["source"], "user");
+
+    let (status, invalid, _) = fixture
+        .get("/api/pipeline/export?format=xml", Some(TOKEN), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid["error"]["code"], "bad_request");
+}
+
+/// The unmeasured latency case must say so instead of inventing zero.
+#[tokio::test]
+async fn an_empty_corpus_reports_no_latency_data() {
+    let fixture = Fixture::new("p6-latency-empty");
+    let (status, body, _) = fixture.get("/api/dashboard", Some(TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["pipeline"]["latency"]["status"], "no_data");
+    assert_eq!(body["pipeline"]["latency"]["sample_count"], 0);
+    assert!(body["pipeline"]["latency"]["p50_ms"].is_null());
 }
 
 /// P1-5: the service refuses to start with a missing or short token, and

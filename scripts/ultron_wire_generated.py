@@ -44,6 +44,15 @@ class HandoffResponse(TypedDict):
     code: str
     expires_in: int
 
+class DashboardQuery(TypedDict):
+    """`server::DashboardQuery`"""
+
+    kind: NotRequired[str | None]
+    source: NotRequired[str | None]
+    query_id: NotRequired[int | None]
+    since: NotRequired[int | None]
+    format: NotRequired[str | None]
+
 class PipelineRequest(TypedDict):
     """`server::PipelineRequest`"""
 

@@ -40,6 +40,15 @@ export interface HandoffResponse {
   expires_in: number;
 }
 
+/** `server::DashboardQuery` */
+export interface DashboardQuery {
+  kind?: string | null;
+  source?: string | null;
+  query_id?: number | null;
+  since?: number | null;
+  format?: string | null;
+}
+
 /** `server::PipelineRequest` */
 export interface PipelineRequest {
   query?: string | null;
