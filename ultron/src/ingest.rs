@@ -65,11 +65,47 @@ impl IngestReport {
 /// `query_id` is the id of the `query_log` row that led to this content. It
 /// is `None` for content the user created directly (a note typed by hand),
 /// because no query surfaced it.
+///
+/// This is the **untraced** path: notes and memos have no raw capture to
+/// point at, so no lineage row is written. Fetched pages use
+/// [`ingest_text_traced`] instead.
 pub fn ingest_text(
     conn: &Connection,
     meta: &UnitMeta,
     text: &str,
     query_id: Option<i64>,
+) -> Result<IngestReport> {
+    ingest_text_traced(conn, meta, text, query_id, None)
+}
+
+/// A raw capture that a page's chunks can be traced back to.
+///
+/// The raw capture is the evidence that the cleaned corpus was derived from
+/// something that was really fetched, so the lineage row points at it. Both
+/// halves are written by the ingestion itself, in the caller's transaction,
+/// so a corpus unit can never exist without the bytes it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageLineage {
+    /// The `raw_capture` row the page's text was stored as.
+    pub raw_id: i64,
+    /// The query that fetched the page, if one did.
+    pub query_id: Option<i64>,
+    /// The engine that returned the page (`bing`, `wikipedia`, …).
+    pub engine: String,
+}
+
+/// Ingest a piece of text, recording the lineage of every chunk.
+///
+/// When `lineage` is given, each chunk gets an `evidence_lineage` row linking
+/// the raw capture, the query and the corpus unit it became. That is what
+/// makes `/api/dashboard` report a real coverage instead of zero: a unit is
+/// either traced to bytes that exist, or it is counted as untraced.
+pub fn ingest_text_traced(
+    conn: &Connection,
+    meta: &UnitMeta,
+    text: &str,
+    query_id: Option<i64>,
+    lineage: Option<&PageLineage>,
 ) -> Result<IngestReport> {
     let chunks = unit::chunk_text(text, CHUNK_TARGET, CHUNK_OVERLAP);
     let mut report = IngestReport::default();
@@ -95,6 +131,20 @@ pub fn ingest_text(
         // because the same page can legitimately be found by two queries.
         if let Some(qid) = query_id {
             link_query(conn, id, qid)?;
+        }
+
+        // The lineage is written for the same reason: the chunk may already
+        // exist from an earlier fetch, and this fetch is still where *this*
+        // copy came from.
+        if let Some(lineage) = lineage {
+            let evidence = crate::pipeline::CleanedEvidence {
+                raw_id: lineage.raw_id,
+                query_id: lineage.query_id,
+                engine: lineage.engine.clone(),
+                quality: crate::pipeline::score_quality(&chunk),
+                text: chunk.clone(),
+            };
+            crate::pipeline::record_evidence(conn, &evidence, Some(id))?;
         }
     }
 
@@ -257,7 +307,40 @@ pub fn ingest_pages_with_embeddings(
             source: source.to_string(),
             origin_at: None,
         };
-        let report = ingest_text(conn, &meta, body, query_id)?;
+
+        // The fetched bytes are stored *before* the chunks, so every unit
+        // this page produces can be traced to something that really came
+        // back from the network. A store failure here is a database fault,
+        // not a missing optimisation: it fails the ingestion instead of
+        // leaving untraceable units behind.
+        //
+        // The snapshot is bounded (`DEFAULT_RAW_TEXT_LIMIT`), and the bound
+        // is recorded on the row (`bytes`), so a truncated snapshot is
+        // visible rather than silent.
+        let lineage = if body.trim().is_empty() {
+            None
+        } else {
+            let capture = crate::pipeline::RawCapture {
+                query_id,
+                url: url.clone(),
+                title: title.clone(),
+                engine: source.to_string(),
+                raw_text: body.clone(),
+                fetched_at: meta.origin_at,
+            };
+            let outcome = crate::pipeline::capture_raw(
+                conn,
+                &capture,
+                crate::pipeline::DEFAULT_RAW_TEXT_LIMIT,
+            )?;
+            Some(PageLineage {
+                raw_id: outcome.id,
+                query_id,
+                engine: source.to_string(),
+            })
+        };
+
+        let report = ingest_text_traced(conn, &meta, body, query_id, lineage.as_ref())?;
         total.inserted += report.inserted;
         total.duplicates += report.duplicates;
         total.unit_ids.extend(report.unit_ids.clone());

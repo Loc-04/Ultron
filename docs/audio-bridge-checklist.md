@@ -376,6 +376,52 @@ controls yet, so nobody has filtered the dashboard in a browser; the CLI
 cross-consumer filtering, a live engine under contention, and every hardware
 gate (real clap, speech accuracy, audibility) remain open.
 
+## Byte-level lineage follow-up (2026-12-15)
+
+The P6 lineage model existed but nothing wrote to it in production. The read
+path was `search -> ingest_answer -> ingest_search -> ingest_pages_with_embeddings`,
+and none of those steps called `capture_raw` or `record_evidence`. In real use
+`raw_capture` and `evidence_lineage` stayed at 0 rows, so quality was 0.0 %,
+coverage was 0.0 %, and every evidence export was an empty header row. The
+dashboard was truthful about a corpus that had never been traced.
+
+The fix is at the one place where fetched bytes become corpus text:
+`ingest_pages_with_embeddings` now captures each page once through
+`pipeline::capture_raw` and routes the chunk loop through `ingest_text_traced`,
+which writes a `CleanedEvidence` row per chunk carrying `raw_id`, `query_id`
+and the engine that returned it. Typed notes and memos stay untraced on
+purpose: a lineage row that points at no capture would be a fabricated audit
+trail. `evidence_hash` is now `sha256(raw_id, text)` so identical boilerplate on
+two different pages stays distinguishable.
+
+| # | Defect | Observed | Fix |
+|---|---|---|---|
+| 1 | Search ingestion wrote no lineage | `raw_capture`, `evidence_lineage` at 0 rows after a real search; coverage 0.0 % | capture and evidence recording wired into `ingest_pages_with_embeddings` |
+| 2 | Two pages sharing boilerplate collided | the chunk-only hash gave both pages the same `evidence_hash` | the hash includes `raw_id` |
+| 3 | Duplicate ingestion could duplicate lineage | unverified before this change | `record_evidence` is keyed on `evidence_hash`; the L2 test asserts the second pass adds no rows |
+
+Verified in Docker this session (`docker compose run --rm build`, temporary data
+root, no user database or model mutation):
+
+| Check | Observed | Outcome |
+|---|---|---|
+| Full offline gate | `GATE PASSED`, 11/11 steps, 84 s | Passed |
+| L2 corpus behaviour | 13 passed, 0 failed | Passed |
+| L1 library | passed | Passed |
+| P1 service HTTP / search contract | 24 / 12 passed | Passed |
+| Generated wire drift, CLI, launcher, self-test, benchmarks | clean | Passed |
+
+The three new L2 tests assert the contract rather than a count: a fetched page
+becomes traced evidence whose lineage rows name both the capture and the query;
+a typed note stays untraced instead of inventing a capture; re-ingesting the
+same answer adds no second lineage row.
+
+Still **Unverified**: no browser session has opened the dashboard against a
+corpus built by a live engine run, so the quality percentage on screen has not
+been seen by a human; the Web UI and the CLI `export` still lack filter
+controls; real clap, speech accuracy, audibility and populated contention runs
+remain open.
+
 ## Local test procedure
 
 Run from the repository root with Docker Desktop running. The Python virtual

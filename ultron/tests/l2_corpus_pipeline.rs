@@ -447,3 +447,106 @@ fn the_reverse_search_ranks_the_right_domain_first() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Lineage — "an untraced unit is a claim without evidence"
+// ---------------------------------------------------------------------------
+
+/// The counts that the dashboard's quality block reads.
+fn lineage_counts(conn: &rusqlite::Connection) -> (i64, i64, i64) {
+    let raw: i64 = conn
+        .query_row("SELECT count(*) FROM raw_capture", [], |r| r.get(0))
+        .unwrap();
+    let evidence: i64 = conn
+        .query_row("SELECT count(*) FROM evidence_lineage", [], |r| r.get(0))
+        .unwrap();
+    let units: i64 = conn
+        .query_row("SELECT count(*) FROM unit", [], |r| r.get(0))
+        .unwrap();
+    (raw, evidence, units)
+}
+
+#[test]
+fn a_fetched_page_becomes_traced_evidence() {
+    let conn = db::open_in_memory().unwrap();
+
+    let answer = answer(&[(
+        "Kubernetes pod eviction",
+        "https://example.test/eviction",
+        &body("kubernetes pod eviction", 12),
+    )]);
+    let stored = ingest::ingest_answer(&conn, "kubernetes pod eviction", &answer).unwrap();
+    assert!(stored.report.inserted > 0);
+
+    let (raw, evidence, units) = lineage_counts(&conn);
+    assert_eq!(raw, 1, "the fetched bytes must be stored once per page");
+    assert!(
+        evidence >= stored.report.inserted as i64,
+        "every inserted chunk must have a lineage row: {evidence} for {}",
+        stored.report.inserted
+    );
+
+    // Every unit is traced to the capture, to the query that fetched it,
+    // and to the unit it became.
+    let untraced: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM unit u
+             WHERE NOT EXISTS (SELECT 1 FROM evidence_lineage e WHERE e.unit_id = u.id)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(untraced, 0, "the corpus must report a real coverage, not 0%");
+
+    let linked: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM evidence_lineage e
+             JOIN raw_capture r ON r.id = e.raw_id
+             JOIN query_log q ON q.id = e.query_id
+             WHERE r.url = 'https://example.test/eviction'
+               AND q.text = 'kubernetes pod eviction'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(linked, evidence, "each lineage row names its capture and query");
+    let _ = units;
+}
+
+#[test]
+fn a_note_is_untraced_rather_than_fabricated() {
+    let conn = db::open_in_memory().unwrap();
+
+    ingest::ingest_note(&conn, "My note", &body("a note about eviction budgets", 6)).unwrap();
+
+    let (raw, evidence, units) = lineage_counts(&conn);
+    assert!(units > 0, "the note is still corpus material");
+    assert_eq!(raw, 0, "a typed note was never fetched, so nothing was captured");
+    assert_eq!(
+        evidence, 0,
+        "a lineage row must point at a real capture; guessing one is forbidden"
+    );
+}
+
+#[test]
+fn ingesting_the_same_page_twice_does_not_duplicate_lineage() {
+    let conn = db::open_in_memory().unwrap();
+    let page = answer(&[(
+        "Kubernetes pod eviction",
+        "https://example.test/eviction",
+        &body("kubernetes pod eviction", 10),
+    )]);
+
+    let first = ingest::ingest_answer(&conn, "kubernetes pod eviction", &page).unwrap();
+    let (raw_once, evidence_once, _) = lineage_counts(&conn);
+    let second = ingest::ingest_answer(&conn, "kubernetes pod eviction", &page).unwrap();
+
+    assert_eq!(first.report.inserted, second.report.duplicates);
+    assert_eq!(second.report.inserted, 0);
+    let (raw_twice, evidence_twice, _) = lineage_counts(&conn);
+    assert_eq!(raw_once, raw_twice, "the same bytes are captured once");
+    assert_eq!(
+        evidence_once, evidence_twice,
+        "a repeated ingestion must not duplicate the lineage"
+    );
+}

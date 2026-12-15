@@ -392,13 +392,26 @@ pub struct CleanedEvidence {
 }
 
 impl CleanedEvidence {
-    /// The idempotency key of the evidence: the hash of its cleaned text.
+    /// The idempotency key of the evidence.
+    ///
+    /// The hash covers the raw capture **and** the text: two pages can
+    /// legitimately share a chunk verbatim (a boilerplate section, a
+    /// quotation), and each of them is still a distinct observation. Keying
+    /// on the text alone would collapse them into one lineage row and leave
+    /// the second page's units counted as untraced.
     pub fn evidence_hash(&self) -> String {
-        let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
-        sha2::Digest::update(&mut hasher, self.text.as_bytes());
-        let digest = sha2::Digest::finalize(hasher);
-        digest.iter().map(|b| format!("{b:02x}")).collect()
+        evidence_hash(self.raw_id, &self.text)
     }
+}
+
+/// The shared idempotency key of a lineage row.
+pub fn evidence_hash(raw_id: i64, text: &str) -> String {
+    let mut hasher = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut hasher, raw_id.to_string().as_bytes());
+    sha2::Digest::update(&mut hasher, [0u8]);
+    sha2::Digest::update(&mut hasher, text.as_bytes());
+    let digest = sha2::Digest::finalize(hasher);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Score how good a piece of cleaned text is, 0..=1.
@@ -1474,34 +1487,14 @@ pub fn ingest_with_raw(
         origin_at: fetched_at,
     };
 
-    // The chunks are what the corpus stores, so the evidence is recorded
-    // per chunk: the lineage then points at the exact piece of text that
-    // became the unit.
-    let chunks = unit::chunk_text(&cleaned, CHUNK_TARGET, CHUNK_OVERLAP);
-    let mut report = crate::ingest::IngestReport::default();
-
-    for chunk in &chunks {
-        let (unit_id, created) = unit::insert_or_get(conn, &meta, chunk)?;
-        if created {
-            report.inserted += 1;
-        } else {
-            report.duplicates += 1;
-        }
-        report.unit_ids.push(unit_id);
-
-        if let Some(qid) = query_id {
-            crate::ingest::link_query(conn, unit_id, qid)?;
-        }
-
-        let evidence = CleanedEvidence {
-            raw_id: outcome.id,
-            query_id,
-            engine: engine.to_string(),
-            text: chunk.clone(),
-            quality: score_quality(chunk),
-        };
-        record_evidence(conn, &evidence, Some(unit_id))?;
-    }
+    // One implementation of "chunk, insert, link, record lineage": the
+    // ingestion owns it so a direct fetch and a search answer cannot drift.
+    let lineage = crate::ingest::PageLineage {
+        raw_id: outcome.id,
+        query_id,
+        engine: engine.to_string(),
+    };
+    let report = crate::ingest::ingest_text_traced(conn, &meta, &cleaned, query_id, Some(&lineage))?;
 
     Ok((report, Some(outcome.id)))
 }
