@@ -416,6 +416,15 @@ becomes traced evidence whose lineage rows name both the capture and the query;
 a typed note stays untraced instead of inventing a capture; re-ingesting the
 same answer adds no second lineage row.
 
+A live run into a throwaway data root (`docker run -v <tmp>:/data
+ultron-server:local --search "kubernetes pod eviction"`, real network, no
+user database touched) produced one `raw_capture` and 33 `evidence_lineage`
+rows for 33 units, with 0 untraced units, 0 rows pointing at a missing
+capture and 0 rows missing a query. Repeating the identical search left the
+row counts unchanged and reported 33 duplicates, so the idempotency holds
+outside the test harness. The pre-existing 879-unit corpus in the mounted
+`./data` still reads coverage 0.0 % because those units were written before
+this fix and nothing backfills them; that is a real gap, not a passing state.
 Still **Unverified**: no browser session has opened the dashboard against a
 corpus built by a live engine run, so the quality percentage on screen has not
 been seen by a human; the Web UI and the CLI `export` still lack filter
