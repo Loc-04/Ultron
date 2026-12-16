@@ -18,7 +18,7 @@
 /// The schema version this build expects.
 ///
 /// Bump this whenever [`migrations`] gains an entry.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 
 /// Every migration, in order. Index `n` is applied when `user_version` is
 /// `n`, and brings it to `n + 1`.
@@ -222,6 +222,25 @@ pub fn migrations() -> Vec<&'static str> {
         );
 
         CREATE INDEX IF NOT EXISTS idx_pipeline_run_started ON pipeline_run(started_at);
+        "#,
+        // ---- v3 -> v4: explicitly account for pre-lineage corpus units ---
+        //
+        // Legacy rows are separate from evidence_lineage because they have
+        // no verified raw capture. They improve observability, never traced
+        // coverage, and carry a stable reason rather than fabricated source.
+        r#"
+        CREATE TABLE IF NOT EXISTS legacy_unit_status (
+            unit_id      INTEGER PRIMARY KEY REFERENCES unit(id) ON DELETE CASCADE,
+            reason       TEXT    NOT NULL DEFAULT 'pre_lineage_unverified',
+            marked_at    INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_legacy_unit_status_marked ON legacy_unit_status(marked_at);
+        INSERT OR IGNORE INTO legacy_unit_status (unit_id, reason, marked_at)
+        SELECT u.id, 'pre_lineage_unverified', CAST(strftime('%s', 'now') AS INTEGER)
+        FROM unit u
+        WHERE NOT EXISTS (
+            SELECT 1 FROM evidence_lineage e WHERE e.unit_id = u.id
+        );
         "#,
     ]
 }

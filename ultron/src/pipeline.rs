@@ -158,6 +158,10 @@ pub struct Quality {
     pub units_total: i64,
     /// The number of corpus units that have a lineage row.
     pub units_traced: i64,
+    /// The number of pre-lineage units explicitly marked as legacy.
+    ///
+    /// These remain untraced and never count toward coverage.
+    pub units_legacy: i64,
     /// The number of raw captures kept.
     pub raw_captures: i64,
     /// The number of cleaned-evidence rows.
@@ -233,6 +237,7 @@ impl RunReport {
                 "coverage": self.quality.coverage,
                 "units_total": self.quality.units_total,
                 "units_traced": self.quality.units_traced,
+                "units_legacy": self.quality.units_legacy,
                 "raw_captures": self.quality.raw_captures,
                 "evidence": self.quality.evidence,
                 "units_dated": self.quality.units_dated,
@@ -488,6 +493,7 @@ pub fn record_evidence(
                 "UPDATE evidence_lineage SET unit_id = ?1 WHERE id = ?2 AND (unit_id IS NULL OR unit_id = ?1)",
                 rusqlite::params![uid, id],
             )?;
+            conn.execute("DELETE FROM legacy_unit_status WHERE unit_id = ?1", [uid])?;
         }
         return Ok(id);
     }
@@ -506,6 +512,9 @@ pub fn record_evidence(
             cleaned_at,
         ],
     )?;
+    if let Some(uid) = unit_id {
+        conn.execute("DELETE FROM legacy_unit_status WHERE unit_id = ?1", [uid])?;
+    }
     Ok(conn.last_insert_rowid())
 }
 
@@ -580,6 +589,27 @@ pub fn untraced_units(conn: &Connection, limit: i64) -> Result<Vec<i64>> {
         .query_map([limit], |r| r.get::<_, i64>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(rows)
+}
+
+/// A compact, explicit account of corpus rows predating verified lineage.
+/// These rows never count as traced coverage and never fabricate captures.
+pub fn legacy_unit_summary(conn: &Connection, limit: i64) -> Result<Value> {
+    let count: i64 = conn.query_row("SELECT count(*) FROM legacy_unit_status", [], |r| r.get(0))?;
+    let mut reasons_stmt = conn.prepare(
+        "SELECT reason, count(*) FROM legacy_unit_status GROUP BY reason ORDER BY reason",
+    )?;
+    let by_reason: Vec<Value> = reasons_stmt
+        .query_map([], |r| {
+            Ok(json!({"reason": r.get::<_, String>(0)?, "count": r.get::<_, i64>(1)?}))
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut ids_stmt = conn.prepare(
+        "SELECT unit_id FROM legacy_unit_status ORDER BY unit_id LIMIT ?1",
+    )?;
+    let unit_ids: Vec<i64> = ids_stmt
+        .query_map([limit], |r| r.get(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(json!({"count": count, "by_reason": by_reason, "unit_ids": unit_ids}))
 }
 
 // ---------------------------------------------------------------------------
@@ -902,6 +932,7 @@ pub fn compute_quality(conn: &Connection) -> Result<Quality> {
         [],
         |r| r.get(0),
     )?;
+    let units_legacy: i64 = conn.query_row("SELECT count(*) FROM legacy_unit_status", [], |r| r.get(0))?;
     let raw_captures: i64 = conn.query_row("SELECT count(*) FROM raw_capture", [], |r| r.get(0))?;
     let evidence: i64 = conn.query_row("SELECT count(*) FROM evidence_lineage", [], |r| r.get(0))?;
     let units_dated: i64 = conn.query_row(
@@ -925,6 +956,7 @@ pub fn compute_quality(conn: &Connection) -> Result<Quality> {
         coverage,
         units_total,
         units_traced,
+        units_legacy,
         raw_captures,
         evidence,
         units_dated,
@@ -1213,6 +1245,7 @@ pub fn dashboard_filtered(conn: &Connection, filter: &DashboardFilter) -> Result
             "coverage": quality.coverage,
             "units_total": quality.units_total,
             "units_traced": quality.units_traced,
+            "units_legacy": quality.units_legacy,
             "units_dated": quality.units_dated,
             "units_undated": quality.units_undated,
         },
